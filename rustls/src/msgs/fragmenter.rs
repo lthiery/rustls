@@ -28,7 +28,7 @@ impl Fragmenter {
         version: EncodableVersion,
         payload: OutboundPlain<'a>,
         encryption_overhead: usize,
-    ) -> impl ExactSizeIterator<Item = Record<OutboundPlain<'a>>> + use<'a> {
+    ) -> impl ExactSizeIterator<Item = Record<OutboundPlain<'a>>> + Clone + use<'a> {
         let max_plaintext = NonZeroUsize::new(
             self.max_frag
                 .get()
@@ -73,6 +73,7 @@ impl Default for Fragmenter {
 }
 
 /// An iterator over borrowed fragments of a payload
+#[derive(Clone)]
 struct Chunker<'a> {
     payload: OutboundPlain<'a>,
     limit: NonZeroUsize,

@@ -55,7 +55,6 @@ impl SendPath {
         };
 
         let len = payload.len();
-        encrypting.key_update_remote.write(tls);
         let limit_reached = encrypting.encrypt_records(
             self.fragmenter.fragment(
                 ContentType::ApplicationData,
@@ -254,7 +253,6 @@ impl SendOutput for SendPath {
                 encrypting.encrypted_len(0),
             );
 
-            encrypting.key_update_remote.write(tls);
             if encrypting.encrypt_records(fragments, tls)? {
                 error!("traffic keys exhausted, closing connection to prevent security failure");
                 self.send_close_notify(tls)?;
@@ -331,18 +329,42 @@ struct Encrypting {
 impl Encrypting {
     /// Encrypt each fragment in `iter`, appending the resulting records to `tls`.
     ///
+    /// A key update response that is waiting to be sent goes out ahead of them.
+    ///
+    /// Everything this appends is announced to `tls` in one [`TlsOutputBuffer::reserve()`]
+    /// call before the first byte of it, so that an output buffer of fixed size can tell
+    /// up front whether it is large enough.
+    ///
     /// The return value indicates whether the confidentiality limit has been reached.
     /// When `true`, the caller should make sure to send a `CloseNotify` message.
     fn encrypt_records<'a>(
         &mut self,
-        iter: impl ExactSizeIterator<Item = Record<OutboundPlain<'a>>>,
+        iter: impl ExactSizeIterator<Item = Record<OutboundPlain<'a>>> + Clone,
         tls: &mut dyn TlsOutputBuffer,
     ) -> Result<bool, Error> {
+        let count = iter.len();
+        let mut announced = self.key_update_remote.len()
+            + iter
+                .clone()
+                .map(|record| self.record_len(record.payload.len()))
+                .sum::<usize>();
+        // The loop below asks the peer for new keys when the current ones near their
+        // limit. Once per call, unless the new keys are worn out by this call too.
+        if self.tls13_key_schedule.is_some()
+            && self
+                .write_seq
+                .saturating_add(count as u64)
+                >= self.write_seq_max
+        {
+            announced += self.record_len(KEY_UPDATE_LEN);
+        }
+        tls.reserve(announced);
+        self.key_update_remote.write(tls);
+
         // Make sure we do the right thing when we're approaching the confidentiality limit
         // of the encryption keys. When we reach the hard limit, we must not encrypt any
         // more records with the current keys. If we reach the soft limit, we should either
         // request a key update (for 1.3) or send a close notify (for 1.2).
-        let count = iter.len();
         if let Some(last) = (count as u64).checked_sub(1) {
             let last = self.write_seq.saturating_add(last);
             if last >= SEQ_HARD_LIMIT {
@@ -350,12 +372,6 @@ impl Encrypting {
             } else if last >= self.write_seq_max && self.tls13_key_schedule.is_none() {
                 return Ok(true);
             }
-        }
-
-        let mut iter = iter.peekable();
-        if let Some(first) = iter.peek() {
-            let record_len = HEADER_SIZE + self.encrypted_len(first.payload.len());
-            tls.reserve(count * record_len);
         }
 
         for record in iter {
@@ -409,7 +425,15 @@ impl Encrypting {
         self.encrypter
             .encrypted_payload_len(payload_len)
     }
+
+    /// The length on the wire of a record that carries `payload_len` bytes.
+    fn record_len(&self, payload_len: usize) -> usize {
+        HEADER_SIZE + self.encrypted_len(payload_len)
+    }
 }
+
+/// The length of a `KeyUpdate` handshake message: a type, a length and the request flag.
+const KEY_UPDATE_LEN: usize = 1 + 3 + 1;
 
 fn send_short(
     message: Message<'_>,
@@ -421,6 +445,9 @@ fn send_short(
     let record = record.borrow_outbound();
     match encrypting {
         Some(encrypting) => {
+            tls.reserve(
+                encrypting.key_update_remote.len() + encrypting.record_len(record.payload.len()),
+            );
             encrypting.key_update_remote.write(tls);
             encrypting.encrypt_outgoing(record, tls)
         }
@@ -454,6 +481,14 @@ enum KeyUpdateRemote {
 }
 
 impl KeyUpdateRemote {
+    /// The length of the response that is awaiting sending, if there is one.
+    fn len(&self) -> usize {
+        match self {
+            Self::Idle => 0,
+            Self::Queued(message) => message.len(),
+        }
+    }
+
     fn write(&mut self, tls: &mut dyn TlsOutputBuffer) {
         let Self::Queued(message) = self else {
             return;

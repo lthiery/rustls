@@ -12,7 +12,7 @@ use rustls::crypto::cipher::OutboundPlain;
 use rustls::error::{AlertDescription, ApiMisuse, InvalidMessage};
 use rustls::server::ServerSide;
 use rustls::split::{ReceiveTraffic, ReceiveTrafficState, SplitConnection};
-use rustls::{Error, SideData, SliceInput};
+use rustls::{Error, SideData, SliceInput, TlsOutputBuffer};
 use rustls_test::{
     KeyType, make_client_config, make_pair, make_pair_for_configs, make_server_config,
 };
@@ -420,6 +420,196 @@ fn kernel_conversion_fails_with_pending_send_data() {
     }
     .dangerous_into_kernel_connection()
     .unwrap();
+}
+
+#[test]
+fn writes_announce_exactly_what_they_append() {
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
+
+    // through an unsplit connection, of a pair of its own
+    {
+        let (mut client, mut server, mut buf) =
+            make_pair(KeyType::default(), &super::provider::DEFAULT_PROVIDER);
+        buf.handshake(&mut client, &mut server);
+        let mut flight = Announced::default();
+        client
+            .write(vec![0x5a; 40_000].as_slice().into(), &mut flight)
+            .unwrap();
+        flight.check();
+    }
+
+    let SplitConnection {
+        send: mut client_send,
+        ..
+    } = client.split().unwrap();
+    let SplitConnection {
+        receive: mut server_recv,
+        ..
+    } = server.split().unwrap();
+
+    // a record's worth and less, a byte more than one record, and many records
+    for len in [1, 100, 16_000, 16_384, 16_385, 100_000] {
+        let data = vec![0x5a; len];
+        let mut flight = Announced::default();
+        client_send
+            .write(data.as_slice().into(), &mut flight)
+            .unwrap();
+        flight.check();
+
+        // and what was appended is what the peer expects
+        let mut received = Vec::new();
+        let mut chunk = flight.bytes;
+        while received.len() < len {
+            let (rest, recv) = check_receive(server_recv, chunk, Collect(&mut received));
+            chunk = rest;
+            server_recv = recv.unwrap();
+        }
+        assert!(chunk.is_empty());
+        assert_eq!(received, data);
+    }
+
+    // into a buffer that already holds something
+    let mut flight = Announced::default();
+    flight
+        .bytes
+        .extend_from_slice(b"already here");
+    client_send
+        .write(b"more".as_slice().into(), &mut flight)
+        .unwrap();
+    flight.check();
+    assert!(
+        flight
+            .bytes
+            .starts_with(b"already here")
+    );
+
+    let mut flight = Announced::default();
+    client_send
+        .refresh_traffic_keys(&mut flight)
+        .unwrap();
+    flight.check();
+
+    let mut flight = Announced::default();
+    client_send.close(&mut flight).unwrap();
+    flight.check();
+}
+
+#[test]
+fn queued_key_update_response_is_announced_with_the_data_it_precedes() {
+    let SplitConnection {
+        send: mut server_send,
+        ..
+    } = split_server_with_queued_key_update();
+
+    let mut flight = Announced::default();
+    server_send
+        .write(vec![0x5a; 40_000].as_slice().into(), &mut flight)
+        .unwrap();
+    flight.check();
+
+    // the response went out, so the next write is of data alone, and shorter
+    let mut again = Announced::default();
+    server_send
+        .write(vec![0x5a; 40_000].as_slice().into(), &mut again)
+        .unwrap();
+    again.check();
+    assert!(again.bytes.len() < flight.bytes.len());
+}
+
+/// A [`TlsOutputBuffer`] that checks how it is used: everything appended to it must
+/// have been announced by one `reserve()` call, made before the first byte arrived.
+#[derive(Default)]
+struct Announced {
+    bytes: Vec<u8>,
+    /// How long `reserve()` calls have said the buffer may become.
+    promised: usize,
+    /// How long the buffer was when the first of them was made.
+    start: Option<usize>,
+    /// `reserve()` calls that announced more after bytes had been appended.
+    late: usize,
+    /// The most by which the buffer outgrew what had been announced.
+    unannounced: usize,
+}
+
+impl Announced {
+    #[track_caller]
+    fn check(&self) {
+        assert_eq!(self.late, 0, "more was announced after the first byte");
+        assert_eq!(self.unannounced, 0, "bytes were appended unannounced");
+        assert_eq!(
+            self.promised,
+            self.bytes.len(),
+            "more was announced than appended"
+        );
+    }
+
+    fn appended(&mut self) {
+        let over = self
+            .bytes
+            .len()
+            .saturating_sub(self.promised);
+        self.unannounced = self.unannounced.max(over);
+    }
+}
+
+impl TlsOutputBuffer for Announced {
+    fn reserve(&mut self, additional: usize) {
+        let start = *self
+            .start
+            .get_or_insert(self.bytes.len());
+        let end = self.bytes.len() + additional;
+        if end > self.promised {
+            if self.bytes.len() > start {
+                self.late += 1;
+            }
+            self.promised = end;
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        self.appended();
+    }
+
+    fn grow(&mut self, additional: usize) -> &mut [u8] {
+        let start = self.bytes.len();
+        self.bytes.resize(start + additional, 0);
+        self.appended();
+        &mut self.bytes[start..]
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn tail_mut(&mut self, start: usize) -> &mut [u8] {
+        &mut self.bytes[start..]
+    }
+}
+
+/// Appends received data to a `Vec`, whatever state follows it.
+struct Collect<'a>(&'a mut Vec<u8>);
+
+impl ConsumeReceiveState for Collect<'_> {
+    fn consume<'a, Side: SideData>(
+        &mut self,
+        state: ReceiveTrafficState<'a, Side>,
+    ) -> Option<ReceiveTraffic<Side>> {
+        match state {
+            ReceiveTrafficState::Available(mut received) => {
+                self.0
+                    .extend_from_slice(received.data());
+                match received.into_next() {
+                    ReceiveTrafficState::ReadMore(recv) => Some(recv),
+                    other => panic!("unexpected state after data: got {other:?}"),
+                }
+            }
+            ReceiveTrafficState::ReadMore(recv) => Some(recv),
+            other => panic!("unexpected state for Collect: got {other:?}"),
+        }
+    }
 }
 
 /// Handshake a pair, then deliver a `key_update` request to the server's

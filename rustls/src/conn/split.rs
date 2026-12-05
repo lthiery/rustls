@@ -214,6 +214,7 @@ pub(super) struct SendInner {
 
 impl SendInner {
     fn pump(&mut self, tls: &mut dyn TlsOutputBuffer) {
+        tls.reserve(self.aside_buffer.len());
         tls.extend_from_slice(&self.aside_buffer);
         self.aside_buffer.clear();
     }
