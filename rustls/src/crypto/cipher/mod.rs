@@ -15,7 +15,7 @@ use crate::suites::ConnectionTrafficSecrets;
 mod messages;
 pub use messages::{
     EncodableVersion, InboundOpaque, OutboundPlain, Payload, Record, RecordError,
-    encode_record_header,
+    encode_record_header, unpad_tls13_plaintext,
 };
 
 /// Factory trait for building [`RecordEncrypter`] and [`RecordDecrypter`] for a TLS1.3 cipher suite.
@@ -153,6 +153,77 @@ pub trait RecordDecrypter: Send + Sync {
         record: Record<InboundOpaque<'a>>,
         seq: u64,
     ) -> Result<Record<&'a [u8]>, Error>;
+
+    /// Decrypt the given TLS record into `out`, leaving the record as it is.
+    ///
+    /// On success the record's plaintext is at the start of `out`, and the content
+    /// type and plaintext length are returned. This is the content type after any
+    /// unprotection, so for TLS1.3 it is the inner content type, and the length
+    /// excludes the inner content type and any padding.
+    ///
+    /// `out` must be at least as long as `record.payload`, the ciphertext, which always
+    /// suffices: [`ApiMisuse::DecryptToBufferTooSmall`] is returned otherwise. On any
+    /// error, the contents of `out` are unspecified, and may include plaintext of a
+    /// record that failed to authenticate. Callers that keep `out` must wipe it.
+    ///
+    /// The default implementation copies the ciphertext into `out`, decrypts it there
+    /// with [`Self::decrypt()`], and moves the plaintext to the start of `out` if it
+    /// did not start there, as in TLS1.2 with an explicit nonce. An implementation
+    /// whose AEAD can open from one buffer into another may override it, to save the
+    /// copy.
+    fn decrypt_to(
+        &mut self,
+        record: Record<&[u8]>,
+        seq: u64,
+        out: &mut [u8],
+    ) -> Result<(ContentType, usize), Error> {
+        decrypt_to_by_in_place_copy(self, record, seq, out)
+    }
+}
+
+/// The default [`RecordDecrypter::decrypt_to()`]: decrypt a copy of the ciphertext in
+/// place in `out`, then move the plaintext to the start of `out`.
+///
+/// Available to [`RecordDecrypter`] implementations that override `decrypt_to()` but
+/// want this behaviour in some of their cases.
+pub fn decrypt_to_by_in_place_copy<D: RecordDecrypter + ?Sized>(
+    decrypter: &mut D,
+    record: Record<&[u8]>,
+    seq: u64,
+    out: &mut [u8],
+) -> Result<(ContentType, usize), Error> {
+    let len = record.payload.len();
+    let Some(out) = out.get_mut(..len) else {
+        return Err(ApiMisuse::DecryptToBufferTooSmall {
+            actual: out.len(),
+            required: len,
+        }
+        .into());
+    };
+    out.copy_from_slice(record.payload);
+
+    let base = out.as_ptr() as usize;
+    let plain = decrypter.decrypt(
+        Record {
+            typ: record.typ,
+            version: record.version,
+            payload: InboundOpaque(out),
+        },
+        seq,
+    )?;
+    let typ = plain.typ;
+    let plain_len = plain.payload.len();
+    // The plaintext is a subslice of `out`. Where it starts, the decrypter decides.
+    let start = (plain.payload.as_ptr() as usize).wrapping_sub(base);
+    debug_assert!(
+        start
+            .checked_add(plain_len)
+            .is_some_and(|end| end <= out.len())
+    );
+    if start != 0 {
+        out.copy_within(start..start + plain_len, 0);
+    }
+    Ok((typ, plain_len))
 }
 
 /// A growable buffer that TLS records are appended to.
@@ -564,7 +635,117 @@ impl Tls12AeadAlgorithm for FakeAead {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
+
+    /// A record whose plaintext follows an 8-byte prefix, as a TLS1.2 AES-GCM
+    /// record's follows its explicit nonce: the default `decrypt_to()` moves it to
+    /// the front.
+    #[test]
+    fn default_decrypt_to_moves_the_plaintext_to_the_front() {
+        struct PrefixedPlaintext;
+
+        impl RecordDecrypter for PrefixedPlaintext {
+            fn decrypt<'a>(
+                &mut self,
+                record: Record<InboundOpaque<'a>>,
+                _seq: u64,
+            ) -> Result<Record<&'a [u8]>, Error> {
+                let payload = record.payload.into_inner();
+                if payload.len() < 8 {
+                    return Err(Error::DecryptError);
+                }
+                Ok(Record {
+                    typ: record.typ,
+                    version: record.version,
+                    payload: &payload[8..],
+                })
+            }
+        }
+
+        let sealed = b"NONCE123the plaintext";
+        let mut out = [0xaa; 32];
+        let (typ, len) = PrefixedPlaintext
+            .decrypt_to(record(sealed), 0, &mut out)
+            .unwrap();
+        assert_eq!(typ, ContentType::ApplicationData);
+        assert_eq!(&out[..len], b"the plaintext");
+
+        // too short to decrypt: the decrypter's own error
+        let result = PrefixedPlaintext.decrypt_to(record(b"short"), 0, &mut out);
+        assert_eq!(result, Err(Error::DecryptError));
+    }
+
+    /// The default `decrypt_to()` gives what `decrypt()` does, leaving the record
+    /// as it was.
+    #[test]
+    fn default_decrypt_to_matches_decrypt() {
+        use crate::crypto::test_provider::Tls13Cipher;
+
+        for plain in [&b""[..], b"hello", &[0x5a; 16384]] {
+            let mut sealed = Vec::new();
+            Tls13Cipher
+                .encrypt(
+                    Record::new(
+                        ContentType::ApplicationData,
+                        EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
+                        OutboundPlain::from(plain),
+                    ),
+                    9,
+                    &mut sealed,
+                )
+                .unwrap();
+            let sealed = sealed.split_off(5);
+
+            let mut in_place = sealed.clone();
+            let want = Tls13Cipher
+                .decrypt(
+                    Record::new(
+                        ContentType::ApplicationData,
+                        EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                        InboundOpaque(&mut in_place),
+                    ),
+                    9,
+                )
+                .map(|record| (record.typ, record.payload.to_vec()));
+
+            let mut out = vec![0xaa; sealed.len()];
+            let got = Tls13Cipher
+                .decrypt_to(record(&sealed), 9, &mut out)
+                .map(|(typ, len)| (typ, out[..len].to_vec()));
+            assert_eq!(got, want);
+            assert_eq!(got.unwrap().1, plain);
+
+            // the wrong sequence number does not authenticate
+            let result = Tls13Cipher.decrypt_to(record(&sealed), 10, &mut out);
+            assert_eq!(result, Err(Error::DecryptError));
+        }
+    }
+
+    #[test]
+    fn default_decrypt_to_needs_room_for_the_ciphertext() {
+        use crate::crypto::test_provider::Tls13Cipher;
+
+        let mut out = [0; 4];
+        let result = Tls13Cipher.decrypt_to(record(b"five!"), 0, &mut out);
+        assert_eq!(
+            result,
+            Err(ApiMisuse::DecryptToBufferTooSmall {
+                actual: 4,
+                required: 5,
+            }
+            .into())
+        );
+    }
+
+    fn record(payload: &[u8]) -> Record<&[u8]> {
+        Record::new(
+            ContentType::ApplicationData,
+            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            payload,
+        )
+    }
 
     #[test]
     fn vec_is_an_output_buffer() {

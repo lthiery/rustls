@@ -542,6 +542,45 @@ impl EncodableVersion {
 /// the content type, which is returned.  See RFC 9846 s5.2.
 ///
 /// ContentType(0) is returned if the record payload is empty or all zeroes.
+/// Find the content type and content of a decrypted TLS1.3 record, for decrypters
+/// that open a record somewhere other than where it was received.
+///
+/// `outer_typ` is the content type in the record's header. `plain` is the decrypted
+/// `TLSInnerPlaintext`: the content, then the inner content type, then any number of
+/// zero bytes of padding. On success, returns the inner content type and the length
+/// of the content, which starts at the beginning of `plain`.
+///
+/// This applies the same checks as decrypting a record in place does: the outer
+/// content type must be application data, the record must not be oversized, the
+/// inner plaintext must not be all zeros, and a protected `change_cipher_spec` is an
+/// error.
+pub fn unpad_tls13_plaintext(
+    outer_typ: ContentType,
+    plain: &[u8],
+) -> Result<(ContentType, usize), Error> {
+    if outer_typ != ContentType::ApplicationData {
+        return Err(PeerMisbehaved::IllegalTls13ContentType.into());
+    }
+
+    if plain.len() > MAX_FRAGMENT_LEN.get() + 1 {
+        return Err(Error::PeerSentOversizedRecord);
+    }
+
+    let Some(at) = plain
+        .iter()
+        .rposition(|&byte| byte != 0)
+    else {
+        return Err(PeerMisbehaved::IllegalTlsInnerPlaintext.into());
+    };
+
+    let typ = ContentType::from(plain[at]);
+    if typ == ContentType::ChangeCipherSpec {
+        return Err(PeerMisbehaved::IllegalMiddleboxChangeCipherSpec.into());
+    }
+
+    Ok((typ, at))
+}
+
 fn unpad_tls13_payload(p: &mut InboundOpaque<'_>) -> ContentType {
     loop {
         match p.pop() {
@@ -571,6 +610,55 @@ mod tests {
 
     use super::*;
     use crate::quic;
+
+    /// The helper for decrypters that open records elsewhere agrees with
+    /// unpadding a record in place, on content type, length and every error.
+    #[test]
+    fn unpad_tls13_plaintext_agrees_with_in_place_unpadding() {
+        let cases: &[(ContentType, &[u8])] = &[
+            (ContentType::ApplicationData, b"hello"),
+            (ContentType::ApplicationData, b""),
+            (ContentType::ApplicationData, b"data   "),
+            (ContentType::ApplicationData, b"  alert "),
+            (ContentType::ApplicationData, b""),
+            (ContentType::ApplicationData, b"   "),
+            (ContentType::ApplicationData, b""),
+            (ContentType::Handshake, b"hello"),
+            (ContentType::Alert, b" "),
+        ];
+        let mut owned: Vec<(ContentType, Vec<u8>)> = cases
+            .iter()
+            .map(|(typ, plain)| (*typ, plain.to_vec()))
+            .collect();
+        owned.push((
+            ContentType::ApplicationData,
+            [&[7; 16384][..], &[23]].concat(),
+        ));
+        owned.push((
+            ContentType::ApplicationData,
+            [&[7; 16385][..], &[23]].concat(),
+        ));
+        owned.push((
+            ContentType::ApplicationData,
+            [&[7; 16384][..], &[23, 0]].concat(),
+        ));
+
+        for (outer, plain) in owned {
+            let mut copy = plain.clone();
+            let want = Record::new(
+                outer,
+                EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                InboundOpaque(&mut copy),
+            )
+            .into_tls13_unpadded_record()
+            .map(|record| (record.typ, record.payload.len()));
+            let got = unpad_tls13_plaintext(outer, &plain);
+            assert_eq!(got, want, "{outer:?} {} bytes", plain.len());
+            if let Ok((_, len)) = got {
+                assert_eq!(&plain[..len], &copy[..len]);
+            }
+        }
+    }
 
     #[test]
     fn single_chunk_with_multiple_slices() {

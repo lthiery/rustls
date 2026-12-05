@@ -1790,6 +1790,20 @@ pub enum ApiMisuse {
 
     /// Secret extraction attempted while send data was pending.
     KernelConnectionWithPendingSendData,
+
+    /// [`RecordDecrypter::decrypt_to()`][] was given an output buffer shorter than the
+    /// ciphertext it was asked to decrypt.
+    ///
+    /// The plaintext of a protected record is never longer than its ciphertext, so an
+    /// output buffer of the ciphertext's length always suffices.
+    ///
+    /// [`RecordDecrypter::decrypt_to()`]: crate::crypto::cipher::RecordDecrypter::decrypt_to()
+    DecryptToBufferTooSmall {
+        /// The length of the output buffer that was given.
+        actual: usize,
+        /// The length it needed to be: that of the ciphertext.
+        required: usize,
+    },
 }
 
 impl fmt::Display for ApiMisuse {
