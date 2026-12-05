@@ -28,10 +28,10 @@ pub use handshake::{Accepted, Tcp, Transport, VerifyPeerIdentity};
 pub(crate) use handshake::{ClientNext, Processed, ServerNext, sealed};
 
 mod receive;
+pub use receive::{CompactOutcome, SliceInput, TlsInputBuffer, VecInput};
 pub(crate) use receive::{
     DataKind, Input, MessageIter, MessageIterMode, ReceivePath, TrafficTemperCounters,
 };
-pub use receive::{SliceInput, TlsInputBuffer, VecInput};
 
 mod send;
 pub(crate) use send::{Encrypter, SendOutput, SendPath};
@@ -112,6 +112,42 @@ impl<Side: SideData, T: Transport> Connection<Side, T> {
 }
 
 impl<Side: SideData> Connection<Side, Tcp> {
+    /// Decrypt the application data at the front of `input` straight into `plain`.
+    ///
+    /// This is an alternative to [`Self::read_tls()`] for the common case, receiving
+    /// application data once the handshake is done, that saves copying the plaintext
+    /// out of `input`: each record is decrypted from where it lies in `input` into
+    /// `plain`, as far as the provider can, and the records whose plaintext is kept are
+    /// discarded from `input`.
+    ///
+    /// It goes on until `input` holds no complete record ([`CompactOutcome::NeedMore`]),
+    /// or the next record is not one it deals with ([`CompactOutcome::Deferred`]):
+    /// a handshake message or an alert, a record that fails or is empty, or anything
+    /// at all while the handshake is in progress. Such a record is left in `input`
+    /// untouched, for [`Self::read_tls()`] to process as it always would, errors and
+    /// alerts included. `read_into()` can be called again after that.
+    ///
+    /// `plain` is given a [`TlsOutputBuffer::reserve()`] for the ciphertext of all the
+    /// application data records that are wholly in `input`, before any plaintext is
+    /// appended. The plaintext appended is never more than that. What is appended for
+    /// a record that is not kept is wiped and truncated away again.
+    pub fn read_into(
+        &mut self,
+        input: &mut dyn TlsInputBuffer,
+        plain: &mut dyn TlsOutputBuffer,
+    ) -> Result<CompactOutcome, Error> {
+        let state = match &mut self.state {
+            Ok(state) => state,
+            Err(error) => return Err(error.clone()),
+        };
+        if !state.is_traffic() {
+            return Ok(CompactOutcome::Deferred);
+        }
+        self.common
+            .recv
+            .read_into(input, plain, &mut || state.received_app_data())
+    }
+
     /// Build a [`MessageHandler`] to process messages from the `input` buffer.
     ///
     /// Any data appended to `tls` should be sent to the peer.
@@ -561,6 +597,10 @@ pub(crate) trait State<Side: SideData>: Send + Sync {
 
     fn handle_decrypt_error(&mut self) {}
 
+    /// Note a record of application data that was received without going through
+    /// [`Self::handle()`], by [`Connection::read_into()`].
+    fn received_app_data(&mut self) {}
+
     fn into_external_state(
         self: Box<Self>,
         _send_keys: &Option<Box<KeyScheduleTrafficSend>>,
@@ -783,6 +823,9 @@ pub(crate) trait StateMachine: Sized {
 
     fn is_traffic(&self) -> bool;
     fn handle_decrypt_error(&mut self);
+    /// Note a record of application data that was received without going through
+    /// [`Self::handle()`], by [`Connection::read_into()`].
+    fn received_app_data(&mut self);
     fn into_external_state(
         self,
         send_keys: &Option<Box<KeyScheduleTrafficSend>>,

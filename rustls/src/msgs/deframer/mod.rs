@@ -340,6 +340,13 @@ impl Deframer {
         !self.spans.is_empty()
     }
 
+    /// Whether the deframer holds nothing at all: no handshake message data, and no
+    /// part of the buffer processed or due to be discarded. Then the buffer it is next
+    /// given starts at a record boundary, and nothing in it is the deframer's.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.spans.is_empty() && self.processed == 0 && self.discard == 0
+    }
+
     #[inline]
     pub(crate) fn processed(&self) -> usize {
         self.processed

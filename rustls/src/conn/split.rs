@@ -7,8 +7,9 @@ use std::sync::MutexGuard;
 use super::kernel::KernelConnection;
 use super::receive::JoinOutput;
 use super::{
-    Connection, ConnectionOutputs, DataKind, Encrypter, MessageIter, MessageIterMode, ReceivePath,
-    SendOutput, SendPath, SideData, Tcp, TlsInputBuffer,
+    CompactOutcome, Connection, ConnectionOutputs, DataKind, Encrypter, MessageIter,
+    MessageIterMode, ReceivePath, SendOutput, SendPath, SideData, StateMachine, Tcp,
+    TlsInputBuffer,
 };
 use crate::client::ClientSide;
 use crate::common_state::{ConnectionOutput, Event, OutputEvent, UnborrowedPayload};
@@ -245,6 +246,32 @@ pub struct ReceiveTraffic<Side: SideData> {
 }
 
 impl<Side: SideData> ReceiveTraffic<Side> {
+    /// Decrypt the application data at the front of `input` straight into `plain`.
+    ///
+    /// This is an alternative to [`Self::read()`] that saves copying the plaintext out
+    /// of `input`: each record is decrypted from where it lies in `input` into `plain`,
+    /// as far as the provider can, and the records whose plaintext is kept are
+    /// discarded from `input`. It behaves as [`Connection::read_into()`] does.
+    ///
+    /// Unlike [`Self::read()`], it takes `&mut self` and lends nothing out: the
+    /// plaintext is in `plain`, not borrowed from `input`.
+    ///
+    /// On [`CompactOutcome::Deferred`] the next record is left in `input` untouched,
+    /// for [`Self::read()`] to process: a handshake message such as a key update, an
+    /// alert, or a record that is empty or fails to decrypt.
+    pub fn read_into(
+        &mut self,
+        input: &mut dyn TlsInputBuffer,
+        plain: &mut dyn TlsOutputBuffer,
+    ) -> Result<CompactOutcome, Error> {
+        let state = &mut self.state;
+        if !state.is_traffic() {
+            return Ok(CompactOutcome::Deferred);
+        }
+        self.recv
+            .read_into(input, plain, &mut || state.received_app_data())
+    }
+
     /// Receive application data from the peer.
     ///
     /// `input` is an instance of the receive buffer abstraction containing

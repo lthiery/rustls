@@ -15,13 +15,14 @@ use crate::common_state::{
     ConnectionOutput, Event, Output, OutputEvent, Side, UnborrowedPayload, maybe_send_fatal_alert,
 };
 use crate::crypto::cipher::{
-    EncodableVersion, InboundOpaque, Payload, Record, RecordDecrypter, TlsOutputBuffer,
+    EncodableVersion, InboundOpaque, Payload, Record, RecordDecrypter, RecordError, TlsOutputBuffer,
 };
 use crate::enums::{ContentType, HandshakeType, ProtocolVersion};
 use crate::error::{AlertDescription, Error, PeerMisbehaved};
 use crate::msgs::{
-    AlertLevel, AlertLevelName, AlertMessagePayload, Deframed, Deframer, Delocator,
-    HandshakeAlignedProof, Locator, MAX_FRAGMENT_LEN, Message, MessagePayload,
+    AlertLevel, AlertLevelName, AlertMessagePayload, Deframed, Deframer, Delocator, HEADER_SIZE,
+    HandshakeAlignedProof, Locator, MAX_FRAGMENT_LEN, Message, MessagePayload, Reader,
+    read_record_header,
 };
 use crate::quic::QuicOutput;
 use crate::tracing::{trace, warn};
@@ -533,6 +534,166 @@ enum DeframeResult<'b> {
     Decrypted(Decrypted<'b>, Range<usize>),
     DecryptionFailed,
     None,
+}
+
+/// Where [`Connection::read_into()`] stopped.
+///
+/// In either case, the plaintext of every record it kept is in the output buffer, and
+/// those records are gone from the input buffer.
+///
+/// [`Connection::read_into()`]: crate::Connection::read_into()
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactOutcome {
+    /// The input holds no complete record. Receive more, and call again.
+    NeedMore,
+
+    /// The next record is not one that `read_into()` deals with: a handshake message,
+    /// an alert, an empty or failed record, or any record while the connection is not
+    /// carrying application data. That record is still in the input. Process it on
+    /// the normal read path, which then returns to where `read_into()` can go on.
+    Deferred,
+}
+
+impl ReceivePath {
+    /// Decrypt the application data records at the front of `input` straight into
+    /// `plain`, until there is no complete record left or the next one is not
+    /// application data.
+    ///
+    /// `kept` is called for every record whose plaintext is kept.
+    ///
+    /// A record is decrypted out of place, leaving it in `input` as it was. If it
+    /// turns out not to be kept, its plaintext is wiped from `plain` and given back,
+    /// the read sequence number is left as it was, and the record is left for the
+    /// normal read path. So anything out of the ordinary, errors included, is dealt
+    /// with there, exactly as it would have been.
+    pub(crate) fn read_into(
+        &mut self,
+        input: &mut dyn TlsInputBuffer,
+        plain: &mut dyn TlsOutputBuffer,
+        kept: &mut dyn FnMut(),
+    ) -> Result<CompactOutcome, Error> {
+        if self.has_received_close_notify
+            || !self.may_receive_application_data
+            || !self.deframer.is_idle()
+            || self
+                .decrypt_state
+                .trial_decryption_len
+                .is_some()
+        {
+            return Ok(CompactOutcome::Deferred);
+        }
+        let Some(decrypter) = self
+            .decrypt_state
+            .record_decrypter
+            .as_mut()
+        else {
+            return Ok(CompactOutcome::Deferred);
+        };
+
+        let buffer = input.slice_mut();
+
+        // Plaintext is never longer than its ciphertext, so the ciphertext of the
+        // complete application data records in the input is the most that is
+        // appended. Announced up front, so a fixed-size output can tell at once.
+        let mut announced = 0;
+        let mut at = 0;
+        while let Some(Ok(header)) = complete_record(&buffer[at..]) {
+            if header.typ != ContentType::ApplicationData {
+                break;
+            }
+            announced += header.len;
+            at += header.end;
+        }
+        if announced > 0 {
+            plain.reserve(announced);
+        }
+
+        let mut consumed = 0;
+        let outcome = loop {
+            let header = match complete_record(&buffer[consumed..]) {
+                Some(Ok(header)) => header,
+                None => break CompactOutcome::NeedMore,
+                // Malformed: the normal path reports it.
+                Some(Err(())) => break CompactOutcome::Deferred,
+            };
+
+            // Handshake messages and alerts outside TLS1.3 records go the normal way.
+            // So does a record at the soft limit of the read sequence number, where
+            // the normal path warns the peer before decrypting it.
+            if header.typ != ContentType::ApplicationData
+                || self.decrypt_state.read_seq >= SEQ_SOFT_LIMIT
+            {
+                break CompactOutcome::Deferred;
+            }
+
+            let record = Record {
+                typ: header.typ,
+                version: EncodableVersion::Legacy(header.version),
+                payload: &buffer[consumed + HEADER_SIZE..consumed + header.end],
+            };
+            let start = plain.len();
+            let out = plain.grow(header.len);
+            let kept_len = match decrypter.decrypt_to(record, self.decrypt_state.read_seq, out) {
+                // Empty fragments count towards a limit that the normal path keeps.
+                Ok((ContentType::ApplicationData, len))
+                    if len > 0 && len <= MAX_FRAGMENT_LEN.get() =>
+                {
+                    Some(len)
+                }
+                _ => None,
+            };
+
+            let Some(len) = kept_len else {
+                // Whatever is there must not be mistaken for data later: on failure,
+                // it may be plaintext of a record that did not authenticate.
+                plain.tail_mut(start).fill(0);
+                plain.truncate(start);
+                break CompactOutcome::Deferred;
+            };
+
+            plain.truncate(start + len);
+            self.decrypt_state.read_seq += 1;
+            self.decrypt_state.has_decrypted = true;
+            self.seen_consecutive_empty_fragments = 0;
+            kept();
+            consumed += header.end;
+        };
+
+        if consumed > 0 {
+            input.discard(consumed);
+        }
+        Ok(outcome)
+    }
+}
+
+/// The header of a record that is wholly in a buffer.
+struct CompleteRecord {
+    typ: ContentType,
+    version: ProtocolVersion,
+    /// Length of the payload.
+    len: usize,
+    /// Where the record ends, from the start of the buffer.
+    end: usize,
+}
+
+/// Read the header of the record at the start of `buffer`: `None` if the record is
+/// not all there yet, and an error if it is malformed.
+fn complete_record(buffer: &[u8]) -> Option<Result<CompleteRecord, ()>> {
+    let mut reader = Reader::new(buffer);
+    let (typ, version, len) = match read_record_header(&mut reader) {
+        Ok(header) => header,
+        Err(RecordError::TooShortForHeader | RecordError::TooShortForLength) => return None,
+        Err(_) => return Some(Err(())),
+    };
+    let len = usize::from(len);
+    let end = HEADER_SIZE + len;
+    (buffer.len() >= end).then_some(Ok(CompleteRecord {
+        typ,
+        version,
+        len,
+        end,
+    }))
 }
 
 /// Record layer that tracks decryption keys.
@@ -1167,6 +1328,132 @@ mod tests {
     use alloc::format;
 
     use super::*;
+
+    /// A receive path ready for application data, decrypting with a pass-through
+    /// decrypter at read sequence number `seq`.
+    fn receiving_at(seq: u64) -> ReceivePath {
+        struct PassThrough;
+        impl RecordDecrypter for PassThrough {
+            fn decrypt<'a>(
+                &mut self,
+                record: Record<InboundOpaque<'a>>,
+                _: u64,
+            ) -> Result<Record<&'a [u8]>, Error> {
+                Ok(record.into_plain_record())
+            }
+        }
+
+        let mut recv = ReceivePath::new(Side::Client);
+        recv.may_receive_application_data = true;
+        recv.decrypt_state.set_record_decrypter(
+            Box::new(PassThrough),
+            &Deframer::default().aligned().unwrap(),
+        );
+        recv.decrypt_state.read_seq = seq;
+        recv
+    }
+
+    /// Application data records with the given payloads, back to back.
+    fn records(payloads: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for payload in payloads {
+            out.extend_from_slice(&[23, 3, 3]);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    fn read_into(recv: &mut ReceivePath, wire: &mut Vec<u8>) -> (CompactOutcome, Vec<u8>, usize) {
+        let mut plain = Vec::new();
+        let mut kept = 0;
+        let mut input = SliceInput::new(wire);
+        let outcome = recv
+            .read_into(&mut input, &mut plain, &mut || kept += 1)
+            .unwrap();
+        let used = input.into_used();
+        wire.drain(..used);
+        (outcome, plain, kept)
+    }
+
+    #[test]
+    fn read_into_defers_at_the_soft_limit_of_the_read_sequence() {
+        let mut recv = receiving_at(SEQ_SOFT_LIMIT - 1);
+        let mut wire = records(&[b"last", b"over"]);
+        let (outcome, plain, kept) = read_into(&mut recv, &mut wire);
+        assert_eq!(outcome, CompactOutcome::Deferred);
+        assert_eq!((plain.as_slice(), kept), (&b"last"[..], 1));
+        assert_eq!(recv.decrypt_state.read_seq, SEQ_SOFT_LIMIT);
+        assert_eq!(
+            wire,
+            records(&[b"over"]),
+            "left for the normal path to warn about"
+        );
+    }
+
+    #[test]
+    fn read_into_defers_empty_fragments_without_counting_them() {
+        let mut recv = receiving_at(0);
+        recv.seen_consecutive_empty_fragments = 3;
+        let mut wire = records(&[b"", b"after"]);
+        let (outcome, plain, kept) = read_into(&mut recv, &mut wire);
+        assert_eq!(
+            (outcome, plain.len(), kept),
+            (CompactOutcome::Deferred, 0, 0)
+        );
+        assert_eq!(recv.decrypt_state.read_seq, 0, "the record is not consumed");
+        assert_eq!(
+            recv.seen_consecutive_empty_fragments, 3,
+            "the normal path counts it"
+        );
+        assert_eq!(wire, records(&[b"", b"after"]));
+    }
+
+    #[test]
+    fn read_into_resets_the_empty_fragment_count_when_it_keeps_data() {
+        let mut recv = receiving_at(0);
+        recv.seen_consecutive_empty_fragments = 3;
+        let mut wire = records(&[b"data"]);
+        let (outcome, plain, kept) = read_into(&mut recv, &mut wire);
+        assert_eq!(outcome, CompactOutcome::NeedMore);
+        assert_eq!((plain.as_slice(), kept), (&b"data"[..], 1));
+        assert_eq!(recv.seen_consecutive_empty_fragments, 0);
+        assert_eq!(recv.decrypt_state.read_seq, 1);
+        assert!(recv.decrypt_state.has_decrypted());
+    }
+
+    #[test]
+    fn read_into_defers_whenever_the_normal_path_has_state() {
+        /// Puts a receive path in a state where the normal path has to go next.
+        type Setup = fn(&mut ReceivePath);
+
+        let cases: [(&str, Setup); 5] = [
+            ("trial decryption", |recv| {
+                recv.decrypt_state.trial_decryption_len = Some(100);
+            }),
+            ("no application data yet", |recv| {
+                recv.may_receive_application_data = false;
+            }),
+            ("close_notify received", |recv| {
+                recv.has_received_close_notify = true;
+            }),
+            ("no decrypter", |recv| {
+                recv.decrypt_state.record_decrypter = None;
+            }),
+            ("deframer holding input", |recv| {
+                recv.deframer.set_discard(5);
+            }),
+        ];
+        for (name, setup) in cases {
+            let mut recv = receiving_at(0);
+            setup(&mut recv);
+            let mut wire = records(&[b"data"]);
+            let (outcome, plain, kept) = read_into(&mut recv, &mut wire);
+            assert_eq!(outcome, CompactOutcome::Deferred, "{name}");
+            assert_eq!((plain.len(), kept), (0, 0), "{name}");
+            assert_eq!(wire, records(&[b"data"]), "{name}");
+        }
+    }
 
     #[test]
     fn test_has_decrypted() {

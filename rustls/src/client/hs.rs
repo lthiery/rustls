@@ -93,6 +93,12 @@ impl StateMachine for ClientState {
         }
     }
 
+    fn received_app_data(&mut self) {
+        if let Self::Tls12(sm) | Self::Tls13(sm) = self {
+            sm.received_app_data();
+        }
+    }
+
     fn into_external_state(
         self,
         send_keys: &Option<Box<KeyScheduleTrafficSend>>,

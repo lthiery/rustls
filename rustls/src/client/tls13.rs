@@ -1722,6 +1722,10 @@ impl State<ClientSide> for ExpectTraffic {
         true
     }
 
+    fn received_app_data(&mut self) {
+        self.counters.received_app_data();
+    }
+
     fn into_external_state(
         self: Box<Self>,
         send_keys: &Option<Box<KeyScheduleTrafficSend>>,
