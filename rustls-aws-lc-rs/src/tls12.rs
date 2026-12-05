@@ -5,13 +5,13 @@ use pki_types::FipsStatus;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaque, Iv, KeyBlockShape, NONCE_LEN, Nonce, OutboundPlain, Record,
     RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm, TlsOutputBuffer,
-    UnsupportedOperationError, encode_record_header, make_tls12_aad,
+    UnsupportedOperationError, decrypt_to_by_in_place_copy, encode_record_header, make_tls12_aad,
 };
 use rustls::crypto::kx::{ActiveKeyExchange, KeyExchangeAlgorithm, SharedSecret};
 use rustls::crypto::tls12::{Prf, PrfSecret};
 use rustls::crypto::{CipherSuite, SignatureScheme};
-use rustls::enums::ProtocolVersion;
-use rustls::error::Error;
+use rustls::enums::{ContentType, ProtocolVersion};
+use rustls::error::{ApiMisuse, Error};
 use rustls::version::TLS12_VERSION;
 use rustls::{CipherSuiteCommon, ConnectionTrafficSecrets, Tls12CipherSuite};
 use zeroize::Zeroizing;
@@ -148,13 +148,25 @@ pub(crate) struct GcmAlgorithm(&'static aead::Algorithm);
 
 impl Tls12AeadAlgorithm for GcmAlgorithm {
     fn decrypter(&self, dec_key: AeadKey, dec_iv: &[u8]) -> Box<dyn RecordDecrypter> {
+        let dec_key_bytes = dec_key;
         // safety: see `encrypter()`.
-        let dec_key =
-            aead::TlsRecordOpeningKey::new(self.0, aead::TlsProtocolId::TLS12, dec_key.as_ref())
-                .unwrap();
+        let dec_key = aead::TlsRecordOpeningKey::new(
+            self.0,
+            aead::TlsProtocolId::TLS12,
+            dec_key_bytes.as_ref(),
+        )
+        .unwrap();
 
         let mut ret = GcmRecordDecrypter {
             dec_key,
+            // As for TLS1.3: `TlsRecordOpeningKey` cannot open into another buffer,
+            // so `decrypt_to()` uses this key, which is not made under FIPS.
+            gather_key: match aws_lc_rs::try_fips_mode() {
+                Ok(()) => None,
+                Err(_) => Some(aead::LessSafeKey::new(
+                    aead::UnboundKey::new(self.0, dec_key_bytes.as_ref()).unwrap(),
+                )),
+            },
             dec_salt: [0u8; 4],
         };
 
@@ -274,6 +286,9 @@ struct GcmRecordEncrypter {
 /// A `RecordDecrypter` for AES-GCM AEAD ciphersuites.  TLS1.2 only.
 struct GcmRecordDecrypter {
     dec_key: aead::TlsRecordOpeningKey,
+    /// The same key, as one that can open from one buffer into another, for
+    /// `decrypt_to()`. `None` under FIPS.
+    gather_key: Option<aead::LessSafeKey>,
     dec_salt: [u8; 4],
 }
 
@@ -315,6 +330,67 @@ impl RecordDecrypter for GcmRecordDecrypter {
         Ok(record
             .into_plain_record_range(GCM_EXPLICIT_NONCE_LEN..GCM_EXPLICIT_NONCE_LEN + plain_len))
     }
+
+    fn decrypt_to(
+        &mut self,
+        record: Record<&[u8]>,
+        seq: u64,
+        out: &mut [u8],
+    ) -> Result<(ContentType, usize), Error> {
+        let Some(key) = &self.gather_key else {
+            return decrypt_to_by_in_place_copy(self, record, seq, out);
+        };
+        check_room(&record, out)?;
+
+        let payload = record.payload;
+        if payload.len() < GCM_OVERHEAD {
+            return Err(Error::DecryptError);
+        }
+        let (explicit, sealed) = payload.split_at(GCM_EXPLICIT_NONCE_LEN);
+        let nonce = {
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&self.dec_salt);
+            nonce[4..].copy_from_slice(explicit);
+            aead::Nonce::assume_unique_for_key(nonce)
+        };
+        let plain_len = payload.len() - GCM_OVERHEAD;
+        let aad = aead::Aad::from(make_tls12_aad(
+            seq,
+            record.typ,
+            record.version.version(),
+            plain_len,
+        ));
+        open_tls12_to(key, nonce, aad, sealed, plain_len, out)?;
+        Ok((record.typ, plain_len))
+    }
+}
+
+/// `RecordDecrypter::decrypt_to()` requires room in `out` for the whole of `record`.
+fn check_room(record: &Record<&[u8]>, out: &[u8]) -> Result<(), Error> {
+    match out.len() < record.payload.len() {
+        true => Err(ApiMisuse::DecryptToBufferTooSmall {
+            actual: out.len(),
+            required: record.payload.len(),
+        }
+        .into()),
+        false => Ok(()),
+    }
+}
+
+/// Open `sealed` (ciphertext, then tag) from where it lies into the first
+/// `plain_len` bytes of `out`. TLS1.2 records have no inner content type or
+/// padding, so that is all there is to it.
+fn open_tls12_to(
+    key: &aead::LessSafeKey,
+    nonce: aead::Nonce,
+    aad: aead::Aad<[u8; 13]>,
+    sealed: &[u8],
+    plain_len: usize,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    let (ciphertext, tag) = sealed.split_at(plain_len);
+    key.open_separate_gather(nonce, aad, ciphertext, tag, &mut out[..plain_len])
+        .map_err(|_| Error::DecryptError)
 }
 
 impl RecordEncrypter for GcmRecordEncrypter {
@@ -421,6 +497,33 @@ impl RecordDecrypter for ChaCha20Poly1305RecordDecrypter {
 
         payload.truncate(plain_len);
         Ok(record.into_plain_record())
+    }
+
+    fn decrypt_to(
+        &mut self,
+        record: Record<&[u8]>,
+        seq: u64,
+        out: &mut [u8],
+    ) -> Result<(ContentType, usize), Error> {
+        check_room(&record, out)?;
+
+        let payload = record.payload;
+        let Some(plain_len) = payload
+            .len()
+            .checked_sub(CHACHAPOLY1305_OVERHEAD)
+        else {
+            return Err(Error::DecryptError);
+        };
+        let nonce =
+            aead::Nonce::assume_unique_for_key(Nonce::new(&self.dec_offset, seq).to_array()?);
+        let aad = aead::Aad::from(make_tls12_aad(
+            seq,
+            record.typ,
+            record.version.version(),
+            plain_len,
+        ));
+        open_tls12_to(&self.dec_key, nonce, aad, payload, plain_len, out)?;
+        Ok((record.typ, plain_len))
     }
 }
 
@@ -572,7 +675,6 @@ mod tests {
     use std::vec::Vec;
 
     use rustls::crypto::cipher::{EncodableVersion, InboundOpaque};
-    use rustls::enums::ContentType;
 
     use super::*;
 
@@ -611,6 +713,132 @@ mod tests {
                 assert_eq!(opened.payload, plain, "{:?}", suite.common.suite);
             }
         }
+    }
+
+    /// Opening a record into another buffer gives what opening it in place does, for
+    /// every suite and every length, and leaves the record alone.
+    #[test]
+    fn decrypt_to_matches_decrypt_and_leaves_the_record_alone() {
+        for suite in ALL_TLS12_CIPHER_SUITES {
+            let name = suite.common.suite;
+            for plain in [&b""[..], b"hello", &[0x5a; 16384], &[0x5a; 16385]] {
+                let sealed = seal(suite, OutboundPlain::from(plain), 0x00);
+                let mut in_place = sealed.clone();
+                let want = decrypter(suite)
+                    .decrypt(
+                        Record::new(
+                            ContentType::ApplicationData,
+                            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                            InboundOpaque(&mut in_place),
+                        ),
+                        TEST_SEQ,
+                    )
+                    .map(|record| (record.typ, record.payload.to_vec()));
+
+                // Prefilled, so that bytes the decrypter failed to write would show.
+                let mut out = vec![0xaa; sealed.len() + 7];
+                let got = decrypter(suite)
+                    .decrypt_to(record(&sealed), TEST_SEQ, &mut out)
+                    .map(|(typ, len)| (typ, out[..len].to_vec()));
+
+                assert_eq!(got, want, "{name:?}, {} bytes", plain.len());
+                assert_eq!(got.unwrap().1, plain);
+                assert_eq!(
+                    sealed,
+                    seal(suite, OutboundPlain::from(plain), 0x00),
+                    "{name:?}: record changed"
+                );
+            }
+        }
+    }
+
+    /// A record that does not authenticate, or is too short to, is an error, and is
+    /// left as it was.
+    #[test]
+    fn decrypt_to_rejects_tampering() {
+        for suite in ALL_TLS12_CIPHER_SUITES {
+            let name = suite.common.suite;
+            let mut sealed = seal(suite, OutboundPlain::from(&b"hello"[..]), 0x00);
+            let mut out = vec![0; sealed.len()];
+
+            // the wrong sequence number, which is in the additional data
+            let result = decrypter(suite).decrypt_to(record(&sealed), TEST_SEQ + 1, &mut out);
+            assert_eq!(result, Err(Error::DecryptError), "{name:?}");
+
+            let last = sealed.len() - 1;
+            sealed[last] ^= 1;
+            let before = sealed.clone();
+            let result = decrypter(suite).decrypt_to(record(&sealed), TEST_SEQ, &mut out);
+            assert_eq!(result, Err(Error::DecryptError), "{name:?}");
+            assert_eq!(sealed, before);
+
+            let result = decrypter(suite).decrypt_to(record(&sealed[..15]), TEST_SEQ, &mut out);
+            assert_eq!(result, Err(Error::DecryptError), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn decrypt_to_needs_room_for_the_ciphertext() {
+        for suite in ALL_TLS12_CIPHER_SUITES {
+            let sealed = seal(suite, OutboundPlain::from(&b"hello"[..]), 0x00);
+            let mut out = vec![0; sealed.len() - 1];
+            let result = decrypter(suite).decrypt_to(record(&sealed), TEST_SEQ, &mut out);
+            assert_eq!(
+                result,
+                Err(ApiMisuse::DecryptToBufferTooSmall {
+                    actual: sealed.len() - 1,
+                    required: sealed.len(),
+                }
+                .into())
+            );
+        }
+    }
+
+    /// Without its gather key, as under FIPS, the GCM decrypter takes the copying
+    /// default, which moves the plaintext from after the explicit nonce to the front.
+    #[test]
+    fn gcm_decrypt_to_without_a_gather_key() {
+        for (suite, algorithm) in [
+            (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, &aead::AES_128_GCM),
+            (TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, &aead::AES_256_GCM),
+        ] {
+            let shape = suite.aead_alg.key_block_shape();
+            let key = test_key(shape.enc_key_len);
+            let mut fallback = GcmRecordDecrypter {
+                dec_key: aead::TlsRecordOpeningKey::new(
+                    algorithm,
+                    aead::TlsProtocolId::TLS12,
+                    key.as_ref(),
+                )
+                .unwrap(),
+                gather_key: None,
+                dec_salt: TEST_IV[..4].try_into().unwrap(),
+            };
+            for plain in [&b""[..], b"hello", &[0x5a; 5000]] {
+                let sealed = seal(suite, OutboundPlain::from(plain), 0x00);
+                let mut out = vec![0xaa; sealed.len()];
+                let (typ, len) = fallback
+                    .decrypt_to(record(&sealed), TEST_SEQ, &mut out)
+                    .unwrap();
+                assert_eq!(typ, ContentType::ApplicationData);
+                assert_eq!(&out[..len], plain, "{:?}", suite.common.suite);
+            }
+        }
+    }
+
+    fn record(sealed: &[u8]) -> Record<&[u8]> {
+        Record::new(
+            ContentType::ApplicationData,
+            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            sealed,
+        )
+    }
+
+    fn decrypter(suite: &Tls12CipherSuite) -> Box<dyn RecordDecrypter> {
+        let shape = suite.aead_alg.key_block_shape();
+        suite
+            .aead_alg
+            .decrypter(test_key(shape.enc_key_len), &TEST_IV[..shape.fixed_iv_len])
     }
 
     fn seal(suite: &Tls12CipherSuite, payload: OutboundPlain<'_>, fill: u8) -> Vec<u8> {
