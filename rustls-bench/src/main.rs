@@ -14,8 +14,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, ValueEnum};
 use rustls::client::{ClientHandshake, Resumption};
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaque, Iv, Record, RecordDecrypter, RecordEncrypter, Tls13AeadAlgorithm,
-    UnsupportedOperationError,
+    AeadKey, InboundOpaque, Iv, KeyBlockShape, Record, RecordDecrypter, RecordEncrypter,
+    Tls12AeadAlgorithm, Tls13AeadAlgorithm, UnsupportedOperationError,
 };
 use rustls::crypto::{CipherSuite, CryptoProvider, Identity};
 use rustls::enums::ProtocolVersion;
@@ -27,7 +27,7 @@ use rustls::split::{ReceiveTraffic, ReceiveTrafficState, SendTraffic};
 use rustls::{
     CipherSuiteCommon, ClientConfig, ClientSide, CompactOutcome, Connection,
     ConnectionTrafficSecrets, HandshakeKind, RootCertStore, ServerConfig, ServerSide, SideData,
-    SliceInput, Tcp, Tls13CipherSuite,
+    SliceInput, Tcp, Tls12CipherSuite, Tls13CipherSuite,
 };
 use rustls_test::KeyType;
 
@@ -759,7 +759,7 @@ enum RecvWay {
     ReadIntoCopying,
 }
 
-/// `provider` with its TLS1.3 decrypters wrapped so that they do not override
+/// `provider` with its decrypters wrapped so that they do not override
 /// `RecordDecrypter::decrypt_to()`, and so take its copying default.
 fn copying_decrypt(mut provider: CryptoProvider) -> CryptoProvider {
     struct CopyingAead(&'static dyn Tls13AeadAlgorithm);
@@ -787,6 +787,35 @@ fn copying_decrypt(mut provider: CryptoProvider) -> CryptoProvider {
             iv: Iv,
         ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
             self.0.extract_keys(key, iv)
+        }
+
+        fn fips(&self) -> FipsStatus {
+            self.0.fips()
+        }
+    }
+
+    struct CopyingAead12(&'static dyn Tls12AeadAlgorithm);
+
+    impl Tls12AeadAlgorithm for CopyingAead12 {
+        fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn RecordEncrypter> {
+            self.0.encrypter(key, iv, extra)
+        }
+
+        fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter> {
+            Box::new(CopyingDecrypter(self.0.decrypter(key, iv)))
+        }
+
+        fn key_block_shape(&self) -> KeyBlockShape {
+            self.0.key_block_shape()
+        }
+
+        fn extract_keys(
+            &self,
+            key: AeadKey,
+            iv: &[u8],
+            explicit: &[u8],
+        ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+            self.0.extract_keys(key, iv, explicit)
         }
 
         fn fips(&self) -> FipsStatus {
@@ -824,6 +853,26 @@ fn copying_decrypt(mut provider: CryptoProvider) -> CryptoProvider {
         })
         .collect();
     provider.tls13_cipher_suites = suites.into();
+
+    let suites: Vec<&'static Tls12CipherSuite> = provider
+        .tls12_cipher_suites
+        .iter()
+        .map(|suite| -> &'static Tls12CipherSuite {
+            Box::leak(Box::new(Tls12CipherSuite {
+                common: CipherSuiteCommon {
+                    suite: suite.common.suite,
+                    hash_provider: suite.common.hash_provider,
+                    confidentiality_limit: suite.common.confidentiality_limit,
+                },
+                protocol_version: suite.protocol_version,
+                prf_provider: suite.prf_provider,
+                kx: suite.kx,
+                sign: suite.sign,
+                aead_alg: Box::leak(Box::new(CopyingAead12(suite.aead_alg))),
+            }))
+        })
+        .collect();
+    provider.tls12_cipher_suites = suites.into();
     provider
 }
 
