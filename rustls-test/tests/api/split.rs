@@ -587,6 +587,10 @@ impl TlsOutputBuffer for Announced {
     fn tail_mut(&mut self, start: usize) -> &mut [u8] {
         &mut self.bytes[start..]
     }
+
+    fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
 }
 
 /// Appends received data to a `Vec`, whatever state follows it.

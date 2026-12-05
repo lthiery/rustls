@@ -169,7 +169,13 @@ pub trait RecordDecrypter: Send + Sync {
 /// that an operation is about to append before it appends any of it, where
 /// it knows.
 ///
+/// What an implementation holds is one contiguous span of memory, as the
+/// contents of a `Vec` are: [`grow()`] and [`tail_mut()`] hand out slices of
+/// it. An output made of several chunks cannot implement this trait.
+///
 /// [`reserve()`]: TlsOutputBuffer::reserve
+/// [`grow()`]: TlsOutputBuffer::grow
+/// [`tail_mut()`]: TlsOutputBuffer::tail_mut
 pub trait TlsOutputBuffer {
     /// Make room for at least `additional` more bytes.
     ///
@@ -198,8 +204,28 @@ pub trait TlsOutputBuffer {
 
     /// The appended bytes from offset `start` on.
     ///
+    /// A caller may only reach back into bytes it appended itself: a
+    /// [`RecordEncrypter`] into the record it is writing, to seal it in place.
+    ///
     /// Panics if `start` is greater than [`len()`][Self::len].
     fn tail_mut(&mut self, start: usize) -> &mut [u8];
+
+    /// Shorten to `len` bytes, dropping what was appended last.
+    ///
+    /// Does nothing if `len` is not less than [`len()`][Self::len]. The bytes
+    /// dropped need not be wiped: a caller that wants them gone overwrites
+    /// them through [`tail_mut()`][Self::tail_mut] first.
+    ///
+    /// This is for decrypting records into the buffer, out of place, where
+    /// what was appended is not all wanted:
+    ///
+    /// - A TLS1.3 record's padding and inner content type follow its
+    ///   plaintext, so the plaintext's length is known only once the record
+    ///   is open, after all of it has been written.
+    /// - Plaintext decrypted ahead of a record that has to be dealt with
+    ///   first is wiped and given back, so that it cannot turn up in the
+    ///   read that follows.
+    fn truncate(&mut self, len: usize);
 }
 
 impl TlsOutputBuffer for Vec<u8> {
@@ -223,6 +249,10 @@ impl TlsOutputBuffer for Vec<u8> {
 
     fn tail_mut(&mut self, start: usize) -> &mut [u8] {
         &mut self[start..]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        Self::truncate(self, len);
     }
 }
 
@@ -535,6 +565,40 @@ impl Tls12AeadAlgorithm for FakeAead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vec_is_an_output_buffer() {
+        let mut vec = b"before".to_vec();
+        let out: &mut dyn TlsOutputBuffer = &mut vec;
+        assert!(!out.is_empty());
+
+        out.reserve(100);
+        out.extend_from_slice(b"header");
+        let start = out.len();
+        assert_eq!(start, 12);
+        out.grow(4).copy_from_slice(b"body");
+        out.extend_from_slice(b"padding");
+        out.tail_mut(start)[0] = b'B';
+        assert_eq!(out.tail_mut(start), b"Bodypadding");
+
+        // give back what turned out not to be wanted, having wiped it
+        out.tail_mut(start + 4).fill(0);
+        out.truncate(start + 4);
+        assert_eq!(out.len(), 16);
+        // truncating to more than there is changes nothing
+        out.truncate(1000);
+        assert_eq!(out.len(), 16);
+        // and the buffer goes on from where it was cut
+        out.extend_from_slice(b"!");
+        assert_eq!(vec, b"beforeheaderBody!");
+
+        let mut empty = Vec::new();
+        let out: &mut dyn TlsOutputBuffer = &mut empty;
+        assert!(out.is_empty());
+        out.truncate(0);
+        assert!(out.grow(0).is_empty());
+        assert!(out.tail_mut(0).is_empty());
+    }
 
     /// Using test values provided in the spec in
     /// <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-15.html#section-2.4>
