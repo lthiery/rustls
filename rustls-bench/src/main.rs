@@ -13,15 +13,21 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
 use rustls::client::{ClientHandshake, Resumption};
+use rustls::crypto::cipher::{
+    AeadKey, InboundOpaque, Iv, Record, RecordDecrypter, RecordEncrypter, Tls13AeadAlgorithm,
+    UnsupportedOperationError,
+};
 use rustls::crypto::{CipherSuite, CryptoProvider, Identity};
 use rustls::enums::ProtocolVersion;
+use rustls::pki_types::FipsStatus;
 use rustls::server::{
     NoServerSessionStorage, ServerHandshake, ServerSessionMemoryCache, WebPkiClientVerifier,
 };
 use rustls::split::{ReceiveTraffic, ReceiveTrafficState, SendTraffic};
 use rustls::{
-    ClientConfig, ClientSide, Connection, HandshakeKind, RootCertStore, ServerConfig, ServerSide,
-    SideData, SliceInput, Tcp,
+    CipherSuiteCommon, ClientConfig, ClientSide, CompactOutcome, Connection,
+    ConnectionTrafficSecrets, HandshakeKind, RootCertStore, ServerConfig, ServerSide, SideData,
+    SliceInput, Tcp, Tls13CipherSuite,
 };
 use rustls_test::KeyType;
 
@@ -42,6 +48,25 @@ pub fn main() {
                     &Parameters::new(bench, &args)
                         .with_plaintext_size(*plaintext_size)
                         .with_max_fragment(*max_fragment_size),
+                );
+            }
+        }
+
+        Command::BulkRecv {
+            cipher_suite,
+            record_size,
+            total,
+            repetitions,
+        } => {
+            let provider = args
+                .provider
+                .unwrap_or_else(Provider::choose_default);
+            for bench in lookup_matching_benches(cipher_suite, args.key_type, &provider).iter() {
+                bench_bulk_recv(
+                    &Parameters::new(bench, &args),
+                    *record_size,
+                    *total,
+                    *repetitions,
                 );
             }
         }
@@ -176,6 +201,32 @@ enum Command {
 
         #[arg(help = "Maximum TLS fragment size")]
         max_fragment_size: Option<usize>,
+    },
+
+    #[command(
+        about = "Compares two ways of receiving bulk data: copying it out, and decrypting it into place",
+        long_about = "Receives the same stream of records in two ways, alternating between them:\n\
+                      `read_tls()` with `handle_all()`, which decrypts each record in place and\n\
+                      copies its plaintext into a `Vec`, and `read_into()`, which decrypts each\n\
+                      record straight into the `Vec`. Only receiving is timed: the records of each\n\
+                      batch are encrypted before the clock starts."
+    )]
+    BulkRecv {
+        #[arg(help = "Which cipher suite to use; see `list-suites` for possible values.")]
+        cipher_suite: String,
+
+        #[arg(
+            long,
+            default_value_t = 16384,
+            help = "Plaintext per record: each write is this long, and makes one record"
+        )]
+        record_size: usize,
+
+        #[arg(long, default_value_t = 64 << 20, help = "Plaintext received per run")]
+        total: usize,
+
+        #[arg(long, default_value_t = 9, help = "Runs of each way, alternating")]
+        repetitions: usize,
     },
 
     #[command(
@@ -695,6 +746,223 @@ fn bench_bulk_one(
     timings
 }
 
+/// How a receiver gets plaintext out of the records it is given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RecvWay {
+    /// `read_tls()` and `handle_all()`: decrypt in place, then copy into a `Vec`.
+    HandleAll,
+    /// `read_into()`: decrypt straight into the `Vec`.
+    ReadInto,
+    /// `read_into()` with the provider's `decrypt_to()` replaced by the default, which
+    /// copies the ciphertext into the `Vec` and decrypts it there. What is left of the
+    /// gain without the provider's help.
+    ReadIntoCopying,
+}
+
+/// `provider` with its TLS1.3 decrypters wrapped so that they do not override
+/// `RecordDecrypter::decrypt_to()`, and so take its copying default.
+fn copying_decrypt(mut provider: CryptoProvider) -> CryptoProvider {
+    struct CopyingAead(&'static dyn Tls13AeadAlgorithm);
+
+    impl Tls13AeadAlgorithm for CopyingAead {
+        fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordEncrypter> {
+            self.0.encrypter(key, iv)
+        }
+
+        fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordDecrypter> {
+            Box::new(CopyingDecrypter(self.0.decrypter(key, iv)))
+        }
+
+        fn key_len(&self) -> usize {
+            self.0.key_len()
+        }
+
+        fn iv_len(&self) -> usize {
+            self.0.iv_len()
+        }
+
+        fn extract_keys(
+            &self,
+            key: AeadKey,
+            iv: Iv,
+        ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+            self.0.extract_keys(key, iv)
+        }
+
+        fn fips(&self) -> FipsStatus {
+            self.0.fips()
+        }
+    }
+
+    struct CopyingDecrypter(Box<dyn RecordDecrypter>);
+
+    impl RecordDecrypter for CopyingDecrypter {
+        fn decrypt<'a>(
+            &mut self,
+            record: Record<InboundOpaque<'a>>,
+            seq: u64,
+        ) -> Result<Record<&'a [u8]>, rustls::Error> {
+            self.0.decrypt(record, seq)
+        }
+    }
+
+    let suites: Vec<&'static Tls13CipherSuite> = provider
+        .tls13_cipher_suites
+        .iter()
+        .map(|suite| -> &'static Tls13CipherSuite {
+            Box::leak(Box::new(Tls13CipherSuite {
+                common: CipherSuiteCommon {
+                    suite: suite.common.suite,
+                    hash_provider: suite.common.hash_provider,
+                    confidentiality_limit: suite.common.confidentiality_limit,
+                },
+                protocol_version: suite.protocol_version,
+                hkdf_provider: suite.hkdf_provider,
+                aead_alg: Box::leak(Box::new(CopyingAead(suite.aead_alg))),
+                quic: suite.quic,
+            }))
+        })
+        .collect();
+    provider.tls13_cipher_suites = suites.into();
+    provider
+}
+
+fn bench_bulk_recv(params: &Parameters, record_size: usize, total: usize, repetitions: usize) {
+    let client_config = params.client_config();
+    let copying_client_config = params.client_config_with(copying_decrypt);
+    let server_config = params.server_config();
+    let ways = [
+        RecvWay::HandleAll,
+        RecvWay::ReadInto,
+        RecvWay::ReadIntoCopying,
+    ];
+    let mut seconds = [Vec::new(), Vec::new(), Vec::new()];
+    for _ in 0..repetitions {
+        for (at, way) in ways.into_iter().enumerate() {
+            let client_config = match way {
+                RecvWay::ReadIntoCopying => &copying_client_config,
+                _ => &client_config,
+            };
+            seconds[at].push(bench_bulk_recv_one(
+                client_config.clone(),
+                server_config.clone(),
+                record_size,
+                total,
+                way,
+            ));
+        }
+    }
+
+    let mib = total as f64 / (1024. * 1024.);
+    let mut medians = [0.; 3];
+    for (at, way) in ["handle_all", "read_into", "read_into(copying)"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut rates: Vec<f64> = seconds[at]
+            .iter()
+            .map(|secs| mib / secs)
+            .collect();
+        rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        medians[at] = rates[rates.len() / 2];
+        println!(
+            "bulk-recv\t{:?}\t{:?}\trecord:{}\t{}\tmedian {:.1} MB/s\tmin {:.1}\tmax {:.1}\tn={}",
+            params.proto.version,
+            params.proto.ciphersuite,
+            record_size,
+            way,
+            medians[at],
+            rates[0],
+            rates[rates.len() - 1],
+            rates.len(),
+        );
+    }
+    println!(
+        "bulk-recv\t{:?}\t{:?}\trecord:{}\tvs handle_all: read_into {:+.1}%, read_into(copying) {:+.1}%",
+        params.proto.version,
+        params.proto.ciphersuite,
+        record_size,
+        (medians[1] / medians[0] - 1.) * 100.,
+        (medians[2] / medians[0] - 1.) * 100.,
+    );
+}
+
+/// Receives `total` bytes of plaintext in records of `record_size`, in `way`, and
+/// returns the seconds spent receiving.
+fn bench_bulk_recv_one(
+    client_config: Arc<ClientConfig>,
+    server_config: Arc<ServerConfig>,
+    record_size: usize,
+    total: usize,
+    way: RecvWay,
+) -> f64 {
+    let server_name = "localhost".try_into().unwrap();
+    let mut client_buffer = Vec::with_capacity(64 * 1024);
+    let mut client = client_config
+        .connect(server_name)
+        .build(&mut client_buffer)
+        .unwrap();
+    let mut server = Connection::new(server_config).unwrap();
+    let mut server_buffer = Vec::with_capacity(64 * 1024);
+    do_handshake(
+        &mut client_buffer,
+        &mut client,
+        &mut server_buffer,
+        &mut server,
+    );
+    // Session tickets and the like, which neither way is to be timed on.
+    transfer(&mut server_buffer, &mut client_buffer, &mut client, None);
+    client_buffer.clear();
+
+    // About what one read from a socket brings.
+    const BATCH: usize = 256 * 1024;
+    let per_batch = (BATCH / record_size).max(1);
+    let plaintext = vec![0x5a; record_size];
+    let mut wire = Vec::with_capacity(per_batch * (record_size + 64));
+    let mut plain = Vec::with_capacity(per_batch * record_size + 64 * 1024);
+    let mut received = 0;
+    let mut seconds = 0.;
+
+    while received < total {
+        let records = per_batch.min((total - received).div_ceil(record_size));
+        for _ in 0..records {
+            server
+                .write(plaintext.as_slice().into(), &mut wire)
+                .unwrap();
+        }
+        let expect = records * record_size;
+
+        plain.clear();
+        let start = Instant::now();
+        let mut input = SliceInput::new(&mut wire);
+        match way {
+            RecvWay::HandleAll => {
+                let state = client
+                    .read_tls(&mut input, &mut client_buffer)
+                    .handle_all(&mut plain)
+                    .unwrap();
+                assert!(!state.peer_has_closed());
+            }
+            RecvWay::ReadInto | RecvWay::ReadIntoCopying => {
+                let outcome = client
+                    .read_into(&mut input, &mut plain)
+                    .unwrap();
+                assert_eq!(outcome, CompactOutcome::NeedMore);
+            }
+        }
+        let used = input.into_used();
+        seconds += duration_nanos(start.elapsed());
+
+        assert_eq!(used, wire.len());
+        assert_eq!(plain.len(), expect);
+        assert!(client_buffer.is_empty());
+        wire.clear();
+        received += expect;
+    }
+
+    seconds
+}
+
 fn bench_bulk_split(params: &Parameters, key_update: bool) {
     let client_config = params.client_config();
     let server_config = params.server_config();
@@ -1077,15 +1345,25 @@ impl Parameters {
     }
 
     fn client_config(&self) -> Arc<ClientConfig> {
+        self.client_config_with(|provider| provider)
+    }
+
+    /// A client configuration whose provider is first passed through `adapt`.
+    fn client_config_with(
+        &self,
+        adapt: impl FnOnce(CryptoProvider) -> CryptoProvider,
+    ) -> Arc<ClientConfig> {
         let mut root_store = RootCertStore::empty();
         root_store
             .add(self.proto.key_type.ca_cert())
             .unwrap();
 
         let cfg = ClientConfig::builder(
-            self.provider
-                .build_with_cipher_suite(self.proto.ciphersuite)
-                .into(),
+            adapt(
+                self.provider
+                    .build_with_cipher_suite(self.proto.ciphersuite),
+            )
+            .into(),
         )
         .with_root_certificates(root_store);
 
