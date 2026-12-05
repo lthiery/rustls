@@ -1,12 +1,11 @@
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 
 use pki_types::FipsStatus;
 use ring::aead;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaque, Iv, KeyBlockShape, NONCE_LEN, Nonce, OutboundPlain, Record,
-    RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm, UnsupportedOperationError,
-    encode_record_header, make_tls12_aad,
+    RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm, TlsOutputBuffer,
+    UnsupportedOperationError, encode_record_header, make_tls12_aad,
 };
 use rustls::crypto::kx::KeyExchangeAlgorithm;
 use rustls::crypto::tls12::PrfUsingHmac;
@@ -297,7 +296,7 @@ impl RecordEncrypter for GcmRecordEncrypter {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(record.payload.len());
         let header = encode_record_header(record.typ, record.version, total_len as u16);
@@ -313,11 +312,11 @@ impl RecordEncrypter for GcmRecordEncrypter {
         ));
         out.extend_from_slice(&nonce.as_ref()[4..]);
         let start = out.len();
-        record.payload.copy_to_vec(out);
+        record.payload.copy_to(out);
 
         let tag = self
             .enc_key
-            .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+            .seal_in_place_separate_tag(nonce, aad, out.tail_mut(start))
             .map_err(|_| Error::EncryptError)?;
         out.extend_from_slice(tag.as_ref());
         Ok(())
@@ -384,7 +383,7 @@ impl RecordEncrypter for ChaCha20Poly1305RecordEncrypter {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(record.payload.len());
         let header = encode_record_header(record.typ, record.version, total_len as u16);
@@ -400,11 +399,11 @@ impl RecordEncrypter for ChaCha20Poly1305RecordEncrypter {
             record.payload.len(),
         ));
         let start = out.len();
-        record.payload.copy_to_vec(out);
+        record.payload.copy_to(out);
 
         let tag = self
             .enc_key
-            .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+            .seal_in_place_separate_tag(nonce, aad, out.tail_mut(start))
             .map_err(|_| Error::EncryptError)?;
         out.extend_from_slice(tag.as_ref());
         Ok(())

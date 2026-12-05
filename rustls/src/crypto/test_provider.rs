@@ -9,8 +9,8 @@ use graviola::hashing::{Hash as _, HashContext as _};
 
 use crate::crypto::cipher::{
     AeadKey, InboundOpaque, Iv, KeyBlockShape, OutboundPlain, Record, RecordDecrypter,
-    RecordEncrypter, Tls12AeadAlgorithm, Tls13AeadAlgorithm, UnsupportedOperationError,
-    encode_record_header,
+    RecordEncrypter, Tls12AeadAlgorithm, Tls13AeadAlgorithm, TlsOutputBuffer,
+    UnsupportedOperationError, encode_record_header,
 };
 use crate::crypto::kx::{
     KeyExchangeAlgorithm, NamedGroup, SharedSecret, StartedKeyExchange, SupportedKxGroup,
@@ -299,7 +299,7 @@ impl RecordEncrypter for Tls13Cipher {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(record.payload.len());
         out.extend_from_slice(&encode_record_header(
@@ -317,7 +317,7 @@ impl RecordEncrypter for Tls13Cipher {
             .chain([&typ[..]])
         {
             for (p, mask) in ch.iter().zip(mask.by_ref()) {
-                out.push(*p ^ *mask);
+                out.extend_from_slice(&[*p ^ *mask]);
             }
         }
 
@@ -371,7 +371,7 @@ impl RecordEncrypter for Tls12Cipher {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(record.payload.len());
         out.extend_from_slice(&encode_record_header(
@@ -384,7 +384,7 @@ impl RecordEncrypter for Tls12Cipher {
 
         for ch in record.payload.chunks() {
             for (p, mask) in ch.iter().zip(mask.by_ref()) {
-                out.push(*p ^ *mask);
+                out.extend_from_slice(&[*p ^ *mask]);
             }
         }
 

@@ -13,7 +13,7 @@ use crate::conn::{
 };
 #[cfg(doc)]
 use crate::crypto;
-use crate::crypto::cipher::{OutboundPlain, Payload};
+use crate::crypto::cipher::{OutboundPlain, Payload, TlsOutputBuffer};
 use crate::enums::ApplicationProtocol;
 use crate::error::Error;
 use crate::msgs::{ClientExtensionsInput, TransportParameters};
@@ -63,7 +63,10 @@ impl ClientConnectionBuilder {
     }
 
     /// Finalize the builder and create the [`Connection`].
-    pub fn build(self, tls: &mut Vec<u8>) -> Result<Connection<ClientSide, Tcp>, Error> {
+    pub fn build(
+        self,
+        tls: &mut dyn TlsOutputBuffer,
+    ) -> Result<Connection<ClientSide, Tcp>, Error> {
         let Self {
             config,
             name,
@@ -152,7 +155,10 @@ impl ClientConnectionBuilder {
     /// [`ClientHandshake`].
     ///
     /// The returned object should be fed data from a single server.
-    pub fn start_handshake(self, tls: &mut Vec<u8>) -> Result<NeedsInput<ClientSide>, Error> {
+    pub fn start_handshake(
+        self,
+        tls: &mut dyn TlsOutputBuffer,
+    ) -> Result<NeedsInput<ClientSide>, Error> {
         let Self {
             config,
             name,
@@ -266,7 +272,7 @@ impl<'a> WriteEarlyData<'a> {
     pub fn write(
         &mut self,
         plaintext: OutboundPlain<'_>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<usize, Error> {
         let state = &mut self.early_data;
         let plaintext = match state.state {
@@ -296,7 +302,7 @@ impl<T: Transport> Connection<ClientSide, T> {
         name: ServerName<'static>,
         extra_exts: ClientExtensionsInput,
         mut transport: T,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<Self, Error> {
         let mut common = CommonState::new(Side::Client, config.fips());
         common

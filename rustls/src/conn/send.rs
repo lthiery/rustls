@@ -2,7 +2,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::{DataKind, SEQ_HARD_LIMIT, SEQ_SOFT_LIMIT};
-use crate::crypto::cipher::{EncodableVersion, OutboundPlain, Record, RecordEncrypter};
+use crate::crypto::cipher::{
+    EncodableVersion, OutboundPlain, Record, RecordEncrypter, TlsOutputBuffer,
+};
 use crate::enums::{ContentType, ProtocolVersion};
 use crate::error::{AlertDescription, ApiMisuse, Error};
 use crate::msgs::{AlertLevel, Fragmenter, HEADER_SIZE, Message, MessagePayload};
@@ -29,7 +31,7 @@ impl SendPath {
     pub(crate) fn send_appdata_encrypt(
         &mut self,
         payload: DataKind<OutboundPlain<'_>>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<usize, Error> {
         let (early, payload) = match payload {
             DataKind::Early(data) => (true, data),
@@ -73,7 +75,7 @@ impl SendPath {
         Ok(len)
     }
 
-    pub(crate) fn send_close_notify(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn send_close_notify(&mut self, tls: &mut dyn TlsOutputBuffer) -> Result<(), Error> {
         if self.has_sent_close_notify {
             return Ok(());
         }
@@ -92,7 +94,10 @@ impl SendPath {
         debug_assert!(matches!(self.encrypt_state, EncryptionState::Encrypting(_)));
     }
 
-    pub(super) fn refresh_traffic_keys(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub(super) fn refresh_traffic_keys(
+        &mut self,
+        tls: &mut dyn TlsOutputBuffer,
+    ) -> Result<(), Error> {
         let encrypting = match &mut self.encrypt_state {
             EncryptionState::Encrypting(encrypting) => encrypting,
             EncryptionState::Retired if self.may_send_application_data => {
@@ -199,7 +204,7 @@ impl SendOutput for SendPath {
         &mut self,
         level: AlertLevel,
         desc: AlertDescription,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let encrypting = match &mut self.encrypt_state {
             EncryptionState::Encrypting(encrypting) => Some(encrypting),
@@ -227,7 +232,7 @@ impl SendOutput for SendPath {
         &mut self,
         m: Message<'_>,
         must_encrypt: bool,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let encrypting = match &mut self.encrypt_state {
             EncryptionState::Encrypting(encrypting) if must_encrypt => Some(encrypting),
@@ -331,7 +336,7 @@ impl Encrypting {
     fn encrypt_records<'a>(
         &mut self,
         iter: impl ExactSizeIterator<Item = Record<OutboundPlain<'a>>>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<bool, Error> {
         // Make sure we do the right thing when we're approaching the confidentiality limit
         // of the encryption keys. When we reach the hard limit, we must not encrypt any
@@ -372,7 +377,7 @@ impl Encrypting {
     fn encrypt_outgoing(
         &mut self,
         plain: Record<OutboundPlain<'_>>,
-        output: &mut Vec<u8>,
+        output: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         assert!(self.write_seq < SEQ_HARD_LIMIT);
         let seq = self.write_seq;
@@ -381,7 +386,7 @@ impl Encrypting {
             .encrypt(plain, seq, output)
     }
 
-    fn send_key_update_request(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    fn send_key_update_request(&mut self, tls: &mut dyn TlsOutputBuffer) -> Result<(), Error> {
         if self.tls13_key_schedule.is_none() {
             return Err(Error::HandshakeNotComplete);
         }
@@ -408,7 +413,7 @@ impl Encrypting {
 
 fn send_short(
     message: Message<'_>,
-    tls: &mut Vec<u8>,
+    tls: &mut dyn TlsOutputBuffer,
     encrypting: Option<&mut Encrypting>,
 ) -> Result<(), Error> {
     // Alerts always fit in a single record, and are never quashed by a `PreEncryptAction`.
@@ -449,11 +454,11 @@ enum KeyUpdateRemote {
 }
 
 impl KeyUpdateRemote {
-    fn write(&mut self, tls: &mut Vec<u8>) {
+    fn write(&mut self, tls: &mut dyn TlsOutputBuffer) {
         let Self::Queued(message) = self else {
             return;
         };
-        tls.append(message);
+        tls.extend_from_slice(message);
         *self = Self::Idle;
     }
 }
@@ -473,7 +478,7 @@ pub(crate) trait SendOutput {
         &mut self,
         level: AlertLevel,
         desc: AlertDescription,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error>;
 
     fn start_traffic(&mut self);
@@ -482,7 +487,7 @@ pub(crate) trait SendOutput {
         &mut self,
         m: Message<'_>,
         must_encrypt: bool,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error>;
 }
 

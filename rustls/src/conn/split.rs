@@ -13,7 +13,7 @@ use super::{
 use crate::client::ClientSide;
 use crate::common_state::{ConnectionOutput, Event, OutputEvent, UnborrowedPayload};
 use crate::conn::private::SideOutput;
-use crate::crypto::cipher::OutboundPlain;
+use crate::crypto::cipher::{OutboundPlain, TlsOutputBuffer};
 use crate::enums::ProtocolVersion;
 use crate::error::{AlertDescription, ApiMisuse, Error};
 use crate::lock::Mutex;
@@ -147,7 +147,7 @@ impl SendTraffic {
     pub fn write(
         &mut self,
         application_data: OutboundPlain<'_>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         inner.pump(tls);
@@ -163,7 +163,7 @@ impl SendTraffic {
     /// This data should then be communicated to the peer.
     ///
     /// This is the final possible operation with a [`SendTraffic`].
-    pub fn close(self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn close(self, tls: &mut dyn TlsOutputBuffer) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         inner.pump(tls);
         inner.send.send_close_notify(tls)
@@ -193,7 +193,7 @@ impl SendTraffic {
     ///
     /// rustls only allows one outstanding request at a time; this function succeeds
     /// but sends nothing if a request is already in-flight.
-    pub fn refresh_traffic_keys(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn refresh_traffic_keys(&mut self, tls: &mut dyn TlsOutputBuffer) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         inner.pump(tls);
         inner.send.refresh_traffic_keys(tls)
@@ -213,7 +213,7 @@ pub(super) struct SendInner {
 }
 
 impl SendInner {
-    fn pump(&mut self, tls: &mut Vec<u8>) {
+    fn pump(&mut self, tls: &mut dyn TlsOutputBuffer) {
         tls.extend_from_slice(&self.aside_buffer);
         self.aside_buffer.clear();
     }
@@ -575,7 +575,7 @@ impl SendOutput for SendAdapter<'_> {
         &mut self,
         level: AlertLevel,
         desc: AlertDescription,
-        _wrong_thread_tls: &mut Vec<u8>,
+        _wrong_thread_tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         self.as_locked(true)
             .send_alert(level, desc)
@@ -591,7 +591,7 @@ impl SendOutput for SendAdapter<'_> {
         &mut self,
         m: Message<'_>,
         must_encrypt: bool,
-        _wrong_thread_tls: &mut Vec<u8>,
+        _wrong_thread_tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         self.as_locked(true)
             .send_msg(m, must_encrypt)

@@ -387,6 +387,7 @@ pub use crate::conn::{
     Connection, IoState, KeyingMaterialExporter, MessageHandler, NeedsInput, SideData, SliceInput,
     Tcp, TlsInputBuffer, Transport, VecInput, VerifyPeerIdentity, kernel,
 };
+pub use crate::crypto::cipher::TlsOutputBuffer;
 /// Types related to "split" mode.
 ///
 /// See [`split::SplitConnection`] for more information.

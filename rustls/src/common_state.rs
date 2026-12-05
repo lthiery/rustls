@@ -7,7 +7,7 @@ use pki_types::{DnsName, FipsStatus};
 
 use crate::client::EchStatus;
 use crate::conn::{DataKind, Exporter, KeyingMaterialExporter, ReceivePath, SendOutput, SendPath};
-use crate::crypto::cipher::{EncodableVersion, Payload};
+use crate::crypto::cipher::{EncodableVersion, Payload, TlsOutputBuffer};
 use crate::crypto::kx::SupportedKxGroup;
 use crate::enums::{ApplicationProtocol, ProtocolVersion};
 use crate::error::{AlertDescription, ApiMisuse, Error};
@@ -39,7 +39,7 @@ impl CommonState {
     ///
     /// This informs the peer that the connection is being closed. Does nothing if any
     /// `close_notify` or fatal alert was already sent.
-    pub fn send_close_notify(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn send_close_notify(&mut self, tls: &mut dyn TlsOutputBuffer) -> Result<(), Error> {
         self.send.send_close_notify(tls)
     }
 
@@ -268,7 +268,7 @@ impl fmt::Debug for ConnectionOutputs {
 pub(crate) fn maybe_send_fatal_alert(
     send: &mut dyn SendOutput,
     error: &Error,
-    tls: &mut Vec<u8>,
+    tls: &mut dyn TlsOutputBuffer,
 ) -> Result<(), Error> {
     let Ok(alert) = AlertDescription::try_from(error) else {
         return Ok(());

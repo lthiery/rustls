@@ -14,7 +14,9 @@ use super::{Connection, SEQ_SOFT_LIMIT, SideData, StateMachine, Transport};
 use crate::common_state::{
     ConnectionOutput, Event, Output, OutputEvent, Side, UnborrowedPayload, maybe_send_fatal_alert,
 };
-use crate::crypto::cipher::{EncodableVersion, InboundOpaque, Payload, Record, RecordDecrypter};
+use crate::crypto::cipher::{
+    EncodableVersion, InboundOpaque, Payload, Record, RecordDecrypter, TlsOutputBuffer,
+};
 use crate::enums::{ContentType, HandshakeType, ProtocolVersion};
 use crate::error::{AlertDescription, Error, PeerMisbehaved};
 use crate::msgs::{
@@ -26,7 +28,7 @@ use crate::tracing::{trace, warn};
 
 pub(crate) struct MessageIter<'a, 'm, Side: SideData, Send: SendOutput + 'a> {
     pub(super) input: &'m mut dyn TlsInputBuffer,
-    pub(super) tls: &'a mut Vec<u8>,
+    pub(super) tls: &'a mut dyn TlsOutputBuffer,
     pub(super) recv: &'a mut ReceivePath,
     pub(super) state: &'a mut Result<Side::State, Error>,
     pub(super) output: JoinOutput<'a, Send>,
@@ -36,7 +38,7 @@ pub(crate) struct MessageIter<'a, 'm, Side: SideData, Send: SendOutput + 'a> {
 impl<'a, 'm, Side: SideData> MessageIter<'a, 'm, Side, SendPath> {
     pub(crate) fn new<T: Transport>(
         input: &'m mut dyn TlsInputBuffer,
-        tls: &'a mut Vec<u8>,
+        tls: &'a mut dyn TlsOutputBuffer,
         conn: &'a mut Connection<Side, T>,
         mode: MessageIterMode,
     ) -> Self {
@@ -60,7 +62,7 @@ impl<'a, 'm, Side: SideData> MessageIter<'a, 'm, Side, SendPath> {
 impl<'a, 'm, 's, Side: SideData> MessageIter<'a, 'm, Side, SendAdapter<'s>> {
     pub(super) fn receive(
         input: &'m mut dyn TlsInputBuffer,
-        tls: &'a mut Vec<u8>,
+        tls: &'a mut dyn TlsOutputBuffer,
         state: &'a mut Result<Side::State, Error>,
         recv: &'a mut ReceivePath,
         output: JoinOutput<'a, SendAdapter<'s>>,
@@ -412,7 +414,7 @@ impl ReceivePath {
         &mut self,
         record: Record<&'a [u8]>,
         aligned_handshake: Option<HandshakeAlignedProof>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
         send: &mut dyn SendOutput,
     ) -> Result<Option<Input<'a>>, Error> {
         // Drop CCS messages during handshake in TLS1.3
@@ -464,7 +466,7 @@ impl ReceivePath {
     fn reject_renegotiation_request(
         &mut self,
         msg: &Message<'_>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
         send: &mut dyn SendOutput,
     ) -> Result<bool, Error> {
         if !self.may_receive_application_data
@@ -681,7 +683,7 @@ pub(crate) struct Decrypted<'a> {
 struct CaptureAppData<'a, 'j, 'm, Send: SendOutput + 'a> {
     recv: &'a mut ReceivePath,
     other: &'a mut JoinOutput<'j, Send>,
-    tls: &'a mut Vec<u8>,
+    tls: &'a mut dyn TlsOutputBuffer,
     /// Store a [`Locator`] initialized from the current receive buffer
     ///
     /// Allows received plaintext data to be unborrowed and stored in

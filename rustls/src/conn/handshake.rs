@@ -17,6 +17,7 @@ use super::{
 use crate::client::{ClientSide, ClientState};
 use crate::common_state::{Protocol, maybe_send_fatal_alert};
 use crate::crypto::VerifiedIdentity;
+use crate::crypto::cipher::TlsOutputBuffer;
 use crate::error::Error;
 use crate::msgs::ServerExtensionsInput;
 use crate::quic::{FromConn, Quic, QuicEvent, QuicOutput};
@@ -144,7 +145,7 @@ impl<T: Transport> Accepted<T> {
         self,
         config: Arc<ServerConfig>,
         exts: ServerExtensionsInput,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<Connection<ServerSide, T>, Error> {
         let Self {
             mut conn,
@@ -174,7 +175,7 @@ impl Accepted<Tcp> {
     pub fn choose_config(
         self,
         config: Arc<ServerConfig>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<ServerHandshake, Error> {
         Ok(ServerHandshake::NeedsInput(NeedsInput(
             self.partial_choose_config(config, ServerExtensionsInput::default(), tls)?,
@@ -237,7 +238,7 @@ impl<Side: SideData, T: Transport> VerifyPeerIdentity<Side, T> {
 
 impl<Side: SideData> VerifyPeerIdentity<Side, Tcp> {
     /// Progress the handshake by calling the pre-configured certificate verification trait.
-    pub fn with_config(self, tls: &mut Vec<u8>) -> Result<Side::Handshake, Error> {
+    pub fn with_config(self, tls: &mut dyn TlsOutputBuffer) -> Result<Side::Handshake, Error> {
         let result = self
             .verify_identity
             .verify_with_config();
@@ -255,7 +256,7 @@ impl<Side: SideData> VerifyPeerIdentity<Side, Tcp> {
     pub fn continue_with(
         self,
         verification_result: Result<VerifiedIdentity<'static>, Error>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<Side::Handshake, Error> {
         self.partial_continue_with(verification_result, tls)?
             .into_handshake()
@@ -294,7 +295,7 @@ impl<Side: SideData, T: Transport> VerifyPeerIdentity<Side, T> {
     fn partial_continue_with(
         self,
         verification_result: Result<VerifiedIdentity<'static>, Error>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<Connection<Side, T>, Error> {
         let Self {
             mut conn,

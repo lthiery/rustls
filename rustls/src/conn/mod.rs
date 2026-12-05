@@ -10,7 +10,7 @@ use crate::common_state::{
     CommonState, ConnectionOutput, ConnectionOutputs, Event, Output, OutputEvent, UnborrowedPayload,
 };
 use crate::crypto::VerifiedIdentity;
-use crate::crypto::cipher::{OutboundPlain, Payload};
+use crate::crypto::cipher::{OutboundPlain, Payload, TlsOutputBuffer};
 use crate::error::{ApiMisuse, Error};
 use crate::kernel::KernelState;
 use crate::msgs::{Delocator, Message, Random, ServerExtensionsInput};
@@ -66,7 +66,7 @@ impl<Side: SideData, T: Transport> Connection<Side, T> {
     pub(crate) fn process(
         mut self,
         input: &mut dyn TlsInputBuffer,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<Processed<Side, T>, Error> {
         let mut iter = MessageIter::new(input, tls, &mut self, MessageIterMode::Handshake);
         let early_data = match iter.next(true) {
@@ -118,7 +118,7 @@ impl<Side: SideData> Connection<Side, Tcp> {
     pub fn read_tls<'a, 'm>(
         &'a mut self,
         input: &'m mut dyn TlsInputBuffer,
-        tls: &'a mut Vec<u8>,
+        tls: &'a mut dyn TlsOutputBuffer,
     ) -> MessageHandler<'a, 'm, Side> {
         MessageHandler::new(input, tls, self)
     }
@@ -139,7 +139,11 @@ impl<Side: SideData> Connection<Side, Tcp> {
     /// If the connection previously encountered a fatal error (for example, while processing
     /// received data in [`Self::read_tls()`]), this returns that error, even if `plaintext`
     /// is empty.
-    pub fn write(&mut self, plaintext: OutboundPlain<'_>, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn write(
+        &mut self,
+        plaintext: OutboundPlain<'_>,
+        tls: &mut dyn TlsOutputBuffer,
+    ) -> Result<(), Error> {
         if let Err(err) = &self.state {
             return Err(err.clone());
         } else if plaintext.is_empty() {
@@ -178,7 +182,7 @@ impl<Side: SideData> Connection<Side, Tcp> {
     ///
     /// rustls only allows one outstanding request at a time; this function succeeds
     /// but sends nothing if a request is already in-flight.
-    pub fn refresh_traffic_keys(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn refresh_traffic_keys(&mut self, tls: &mut dyn TlsOutputBuffer) -> Result<(), Error> {
         self.common
             .send
             .refresh_traffic_keys(tls)
@@ -266,7 +270,7 @@ impl<Side: SideData> Connection<Side, Tcp> {
     /// This informs the peer that the connection is being closed.
     ///
     /// Does nothing if any `close_notify` or fatal alert was already sent.
-    pub fn send_close_notify(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn send_close_notify(&mut self, tls: &mut dyn TlsOutputBuffer) -> Result<(), Error> {
         self.common.send_close_notify(tls)
     }
 }
@@ -284,7 +288,7 @@ impl<T: Transport> Connection<ServerSide, T> {
         choose: Box<ChooseConfig>,
         exts: ServerExtensionsInput,
         config: Arc<ServerConfig>,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         self.common
             .send
@@ -368,7 +372,7 @@ pub struct MessageHandler<'a, 'm, Side: SideData> {
 impl<'a, 'm, Side: SideData> MessageHandler<'a, 'm, Side> {
     pub(crate) fn new(
         input: &'m mut dyn TlsInputBuffer,
-        tls: &'a mut Vec<u8>,
+        tls: &'a mut dyn TlsOutputBuffer,
         conn: &'a mut Connection<Side, impl Transport>,
     ) -> Self {
         Self {
@@ -523,7 +527,7 @@ impl<Side: SideData> NeedsInput<Side> {
     pub fn process(
         self,
         input: &mut dyn TlsInputBuffer,
-        tls: &mut Vec<u8>,
+        tls: &mut dyn TlsOutputBuffer,
     ) -> Result<Side::Handshake, Error> {
         Side::Handshake::try_from(self.0.process(input, tls)?)
     }
@@ -684,7 +688,7 @@ pub(crate) struct SideCommonOutput<'a, 'q> {
     pub(crate) side: &'a mut dyn SideOutput,
     pub(crate) quic: Option<&'q mut dyn QuicOutput>,
     pub(crate) common: &'a mut CommonState,
-    pub(crate) tls: &'a mut Vec<u8>,
+    pub(crate) tls: &'a mut dyn TlsOutputBuffer,
 }
 
 impl<'q> Output<'_> for SideCommonOutput<'_, 'q> {

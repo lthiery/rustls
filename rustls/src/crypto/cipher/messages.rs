@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut, Range};
 use core::{fmt, slice};
 
+use super::TlsOutputBuffer;
 use crate::Protocol;
 use crate::enums::{ContentType, ProtocolVersion};
 use crate::error::{Error, InvalidMessage, PeerMisbehaved};
@@ -153,11 +154,11 @@ impl Record<OutboundPlain<'_>> {
         buf
     }
 
-    pub(crate) fn encode_unencrypted(&self, buf: &mut Vec<u8>) {
+    pub(crate) fn encode_unencrypted(&self, buf: &mut dyn TlsOutputBuffer) {
         let len = self.payload.len();
         debug_assert!(len <= usize::from(u16::MAX));
         buf.extend_from_slice(&encode_record_header(self.typ, self.version, len as u16));
-        self.payload.copy_to_vec(buf);
+        self.payload.copy_to(buf);
     }
 }
 
@@ -233,8 +234,13 @@ impl<'a> OutboundPlain<'a> {
 
     /// Append all bytes to a vector
     pub fn copy_to_vec(&self, vec: &mut Vec<u8>) {
+        self.copy_to(vec);
+    }
+
+    /// Append all bytes to an output buffer
+    pub fn copy_to(&self, out: &mut dyn TlsOutputBuffer) {
         for chunk in self.chunks() {
-            vec.extend_from_slice(chunk);
+            out.extend_from_slice(chunk);
         }
     }
 

@@ -1,12 +1,11 @@
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 
 use aws_lc_rs::{aead, tls_prf};
 use pki_types::FipsStatus;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaque, Iv, KeyBlockShape, NONCE_LEN, Nonce, OutboundPlain, Record,
-    RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm, UnsupportedOperationError,
-    encode_record_header, make_tls12_aad,
+    RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm, TlsOutputBuffer,
+    UnsupportedOperationError, encode_record_header, make_tls12_aad,
 };
 use rustls::crypto::kx::{ActiveKeyExchange, KeyExchangeAlgorithm, SharedSecret};
 use rustls::crypto::tls12::{Prf, PrfSecret};
@@ -323,7 +322,7 @@ impl RecordEncrypter for GcmRecordEncrypter {
         &mut self,
         msg: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(msg.payload.len());
 
@@ -345,8 +344,9 @@ impl RecordEncrypter for GcmRecordEncrypter {
             // Contiguous plaintext is sealed out-of-place, straight from the
             // borrowed input.
             Some(plain) => {
-                out.resize(start + total_len - GCM_EXPLICIT_NONCE_LEN, 0);
-                let (ciphertext, tag) = out[start..].split_at_mut(plain.len());
+                let (ciphertext, tag) = out
+                    .grow(total_len - GCM_EXPLICIT_NONCE_LEN)
+                    .split_at_mut(plain.len());
                 self.enc_key
                     .seal_out_of_place_scatter(nonce, aad, plain, ciphertext, &[], tag)
                     .map_err(|_| Error::EncryptError)?;
@@ -354,11 +354,11 @@ impl RecordEncrypter for GcmRecordEncrypter {
             // Fragmented plaintext is gathered into `out` and then sealed in place.
             // We can't use the out-of-place seal as it requires contiguous input.
             None => {
-                msg.payload.copy_to_vec(out);
+                msg.payload.copy_to(out);
 
                 let tag = self
                     .enc_key
-                    .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+                    .seal_in_place_separate_tag(nonce, aad, out.tail_mut(start))
                     .map_err(|_| Error::EncryptError)?;
                 out.extend_from_slice(tag.as_ref());
             }
@@ -429,7 +429,7 @@ impl RecordEncrypter for ChaCha20Poly1305RecordEncrypter {
         &mut self,
         msg: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(msg.payload.len());
 
@@ -451,8 +451,9 @@ impl RecordEncrypter for ChaCha20Poly1305RecordEncrypter {
             // Contiguous plaintext is sealed out-of-place, straight from the
             // borrowed input.
             Some(plain) => {
-                out.resize(start + total_len, 0);
-                let (ciphertext, tag) = out[start..].split_at_mut(plain.len());
+                let (ciphertext, tag) = out
+                    .grow(total_len)
+                    .split_at_mut(plain.len());
                 self.enc_key
                     .seal_out_of_place_scatter(nonce, aad, plain, ciphertext, &[], tag)
                     .map_err(|_| Error::EncryptError)?;
@@ -460,11 +461,11 @@ impl RecordEncrypter for ChaCha20Poly1305RecordEncrypter {
             // Fragmented plaintext is gathered into `out` and then sealed in place.
             // We can't use the out-of-place seal as it requires contiguous input.
             None => {
-                msg.payload.copy_to_vec(out);
+                msg.payload.copy_to(out);
 
                 let tag = self
                     .enc_key
-                    .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+                    .seal_in_place_separate_tag(nonce, aad, out.tail_mut(start))
                     .map_err(|_| Error::EncryptError)?;
                 out.extend_from_slice(tag.as_ref());
             }

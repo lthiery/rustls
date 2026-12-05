@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 
 use pki_types::FipsStatus;
 use ring::hkdf::{self, KeyType};
@@ -7,7 +6,8 @@ use ring::{aead, hmac};
 use rustls::crypto::CipherSuite;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaque, Iv, Nonce, OutboundPlain, Record, RecordDecrypter, RecordEncrypter,
-    Tls13AeadAlgorithm, UnsupportedOperationError, encode_record_header, make_tls13_aad,
+    Tls13AeadAlgorithm, TlsOutputBuffer, UnsupportedOperationError, encode_record_header,
+    make_tls13_aad,
 };
 use rustls::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock, OutputLengthError};
 use rustls::enums::ContentType;
@@ -213,7 +213,7 @@ impl RecordEncrypter for Tls13RecordEncrypter {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(record.payload.len());
         let typ = ContentType::ApplicationData;
@@ -224,12 +224,12 @@ impl RecordEncrypter for Tls13RecordEncrypter {
         let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).to_array()?);
         let aad = aead::Aad::from(make_tls13_aad(typ, record.version.encode(), total_len));
         let start = out.len();
-        record.payload.copy_to_vec(out);
+        record.payload.copy_to(out);
         out.extend_from_slice(&record.typ.to_array());
 
         let tag = self
             .enc_key
-            .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+            .seal_in_place_separate_tag(nonce, aad, out.tail_mut(start))
             .map_err(|_| Error::EncryptError)?;
         out.extend_from_slice(tag.as_ref());
         Ok(())

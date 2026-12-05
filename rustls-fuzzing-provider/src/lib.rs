@@ -6,8 +6,8 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerVerifier;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaque, Iv, KeyBlockShape, OutboundPlain, Record, RecordDecrypter,
-    RecordEncrypter, Tls12AeadAlgorithm, Tls13AeadAlgorithm, UnsupportedOperationError,
-    encode_record_header,
+    RecordEncrypter, Tls12AeadAlgorithm, Tls13AeadAlgorithm, TlsOutputBuffer,
+    UnsupportedOperationError, encode_record_header,
 };
 use rustls::crypto::kx::{
     KeyExchangeAlgorithm, NamedGroup, SharedSecret, StartedKeyExchange, SupportedKxGroup,
@@ -322,7 +322,7 @@ impl RecordEncrypter for Tls13Cipher {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(record.payload.len());
         out.extend_from_slice(&encode_record_header(
@@ -332,10 +332,11 @@ impl RecordEncrypter for Tls13Cipher {
         ));
 
         let offs = out.len();
-        record.payload.copy_to_vec(out);
+        record.payload.copy_to(out);
         out.extend_from_slice(&record.typ.to_array());
 
-        for (p, mask) in out[offs..]
+        for (p, mask) in out
+            .tail_mut(offs)
             .iter_mut()
             .zip(AEAD_MASK.iter().cycle())
         {
@@ -392,7 +393,7 @@ impl RecordEncrypter for Tls12Cipher {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error> {
         let total_len = self.encrypted_payload_len(record.payload.len());
         out.extend_from_slice(&encode_record_header(
@@ -402,9 +403,10 @@ impl RecordEncrypter for Tls12Cipher {
         ));
 
         let offs = out.len();
-        record.payload.copy_to_vec(out);
+        record.payload.copy_to(out);
 
-        for (o, m) in out[offs..]
+        for (o, m) in out
+            .tail_mut(offs)
             .iter_mut()
             .zip(AEAD_MASK.iter().cycle())
         {

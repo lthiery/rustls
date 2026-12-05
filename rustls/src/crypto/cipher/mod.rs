@@ -155,6 +155,77 @@ pub trait RecordDecrypter: Send + Sync {
     ) -> Result<Record<&'a [u8]>, Error>;
 }
 
+/// A growable buffer that TLS records are appended to.
+///
+/// This is what rustls needs of the `Vec<u8>` it writes its output into, and
+/// `Vec<u8>` implements it. Other implementations let the caller decide where
+/// that output lives: in memory that was allocated up front, for example, or
+/// that an I/O interface wants the data to be in.
+///
+/// Like a `Vec`, an implementation cannot refuse to grow. One with a fixed
+/// amount of memory has to find more when that runs out, by moving what it
+/// holds to the heap for example, and can tell its owner afterwards that it
+/// did. To let it make that choice early, rustls calls [`reserve()`] with all
+/// that an operation is about to append before it appends any of it, where
+/// it knows.
+///
+/// [`reserve()`]: TlsOutputBuffer::reserve
+pub trait TlsOutputBuffer {
+    /// Make room for at least `additional` more bytes.
+    ///
+    /// After this, appending up to `additional` bytes must not invalidate
+    /// what [`tail_mut()`][Self::tail_mut] returned for longer than appending
+    /// to a `Vec` with spare capacity would. No more is asked of it: the
+    /// appends that follow must succeed whether or not they were announced.
+    fn reserve(&mut self, additional: usize);
+
+    /// Append `bytes`.
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+
+    /// Append `additional` bytes and return them, to be written to.
+    ///
+    /// Their values are unspecified, but they are initialized.
+    fn grow(&mut self, additional: usize) -> &mut [u8];
+
+    /// The number of bytes appended so far, including any that were there
+    /// before rustls was given the buffer.
+    fn len(&self) -> usize;
+
+    /// Whether nothing has been appended.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The appended bytes from offset `start` on.
+    ///
+    /// Panics if `start` is greater than [`len()`][Self::len].
+    fn tail_mut(&mut self, start: usize) -> &mut [u8];
+}
+
+impl TlsOutputBuffer for Vec<u8> {
+    fn reserve(&mut self, additional: usize) {
+        Self::reserve(self, additional);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Self::extend_from_slice(self, bytes);
+    }
+
+    fn grow(&mut self, additional: usize) -> &mut [u8] {
+        let start = self.len();
+        self.resize(start + additional, 0);
+        &mut self[start..]
+    }
+
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    fn tail_mut(&mut self, start: usize) -> &mut [u8] {
+        &mut self[start..]
+    }
+}
+
 /// Objects with this trait can encrypt TLS records.
 pub trait RecordEncrypter: Send + Sync {
     /// Encrypt the given TLS record, appending it to `out`.
@@ -168,7 +239,7 @@ pub trait RecordEncrypter: Send + Sync {
         &mut self,
         record: Record<OutboundPlain<'_>>,
         seq: u64,
-        out: &mut Vec<u8>,
+        out: &mut dyn TlsOutputBuffer,
     ) -> Result<(), Error>;
 
     /// Return the length of the ciphertext that results from encrypting plaintext of length `payload_len`.

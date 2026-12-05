@@ -1975,7 +1975,7 @@ mod plaintext {
     use rustls::ConnectionTrafficSecrets;
     use rustls::crypto::cipher::{
         AeadKey, InboundOpaque, Iv, OutboundPlain, RecordDecrypter, RecordEncrypter,
-        Tls13AeadAlgorithm, UnsupportedOperationError, encode_record_header,
+        Tls13AeadAlgorithm, TlsOutputBuffer, UnsupportedOperationError, encode_record_header,
     };
 
     use super::*;
@@ -2011,7 +2011,7 @@ mod plaintext {
             &mut self,
             record: Record<OutboundPlain<'_>>,
             _seq: u64,
-            out: &mut Vec<u8>,
+            out: &mut dyn TlsOutputBuffer,
         ) -> Result<(), Error> {
             out.extend_from_slice(&encode_record_header(
                 ContentType::ApplicationData,
